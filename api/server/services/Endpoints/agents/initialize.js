@@ -261,6 +261,19 @@ const initializeClientWithProvider = async ({
   if (!endpointOption) {
     throw new Error('Endpoint option not provided');
   }
+  if (process.env.WEBOS_CHAT_GATEWAY_KEY_FILE) {
+    const endpointURL = 'http://127.0.0.1:38141/internal-ai-chat/v1';
+    const turn = req.get('X-WebOS-Turn');
+    if (!/^[A-Za-z0-9_-]{43}$/.test(turn ?? '')) {
+      throw new Error('A signed WebOS chat turn is required.');
+    }
+    const custom = req.config.endpoints.custom.map((endpoint) =>
+      endpoint.name === 'Qwen' && endpoint.baseURL === endpointURL
+        ? { ...endpoint, apiKey: turn }
+        : endpoint,
+    );
+    req.config = { ...req.config, endpoints: { ...req.config.endpoints, custom } };
+  }
   const appConfig = req.config;
   const completionWakeupsEnabled = backgroundCompletionWakeupsEnabled(
     appConfig?.endpoints?.[EModelEndpoint.agents],

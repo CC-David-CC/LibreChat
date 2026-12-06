@@ -1,7 +1,7 @@
 version: 1.3.19
 cache: true
 interface:
-  customWelcome: 'What would you like to ask Qwen?'
+  customWelcome: 'Ask Qwen. Each completed reply costs 1 CC.'
   endpointsMenu: false
   modelSelect: false
   marketplace:
@@ -13,8 +13,8 @@ interface:
 endpoints:
   custom:
     - name: Qwen
-      apiKey: local-worker
-      baseURL: http://127.0.0.1:28149/v1
+      apiKey: requires-signed-webos-turn
+      baseURL: http://127.0.0.1:38141/internal-ai-chat/v1
       models:
         default: [qwen4-xfast]
         fetch: false
