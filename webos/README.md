@@ -37,6 +37,8 @@ The default sampler uses temperature **0.7**, top-p **0.8**, top-k **20**, min-p
 
 To shorten the history sent to Qwen, open the context meter and choose **Compact context**. It produces a summary. The original messages stay visible when you scroll back. Manual compaction uses one completed Qwen reply and costs **1 CC**. The current WordCraft integration carries file revision receipts in message history. If a later turn loses track of a file after compaction, select the original again with **Edit WebOS File**.
 
+When the meter says **Context window is filling up**, use manual compaction before sending another long turn. In this release, automatic compaction can settle the summary charge and then show a 409 on the requested answer.
+
 ## For maintainers
 
 The [WebOS app launcher](app.mjs) handles signed-in launch and the file picker. The [LibreChat configuration](ai-chat.yaml) defines the local Qwen endpoint. The [WebOS deployment and test notes](https://github.com/CC-David-CC/WebOS/blob/webos/ai-chat-live/deploy/AI-CHAT.md) cover session handoff, conversation storage, billing, and browser verification.
