@@ -21,11 +21,15 @@ Open the [WebOS desktop](https://ksu.codes/), choose **APPs → Office → WordC
 
 ![A reply confirming the save to Documents/Aster Letter.docx and showing the revised July 15 invitation](screenshots/saved-letter.png)
 
+![A report in AI Chat with its saved reply, WordCraft link and conversation file controls](screenshots/report-desktop.png)
+
 ## Work with a file you already have
 
 Open **Files in this chat → Add from My Files** and select a DOCX, TXT, or Markdown file. **Read** starts on. Turn on **Edit** to allow changes to the original. **Remove from chat** revokes future access and keeps the original in My Files. Earlier quotes remain in the conversation.
 
 To watch a revision, open the same saved DOCX in WordCraft in a second WebOS tab. If the editor has no unsaved changes, it shows the revision after AI Chat saves it. If you have already started typing in WordCraft, the editor keeps your draft and shows a newer-revision notice.
+
+![The revised pond report opened from the same conversation on a Moto G phone](screenshots/report-phone.png)
 
 ## Qwen settings and conversation length
 
