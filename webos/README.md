@@ -29,6 +29,14 @@ In the AI Chat toolbar, choose **Reference WebOS File** to ask questions about a
 
 To watch a revision, open the same saved DOCX in WordCraft in a second WebOS tab. If the editor has no unsaved changes, it shows the revision after AI Chat saves it. If you have already started typing in WordCraft, the editor keeps your draft and shows a newer-revision notice.
 
+## Qwen settings and conversation length
+
+New chats use the 400,000-token Qwen worker on llm-49. The context meter shows the available input budget after reserving the chosen output allowance and a 1% margin for tokenization differences and WebOS tools. A conversation with its own smaller **Max Context Tokens** setting keeps that limit. Clear the field to use the model default.
+
+The default sampler uses temperature **0.7**, top-p **0.8**, top-k **20**, min-p **0**, presence penalty **1.5**, frequency penalty **0**, and repetition penalty **1**. Thinking stays off. You can change temperature, top-p, presence penalty, frequency penalty, or the output limit under **Parameters**.
+
+To shorten the history sent to Qwen, open the context meter and choose **Compact context**. It produces a summary. The original messages stay visible when you scroll back. Manual compaction uses one completed Qwen reply and costs **1 CC**. The current WordCraft integration carries file revision receipts in message history. If a later turn loses track of a file after compaction, select the original again with **Edit WebOS File**.
+
 ## For maintainers
 
 The [WebOS app launcher](app.mjs) handles signed-in launch and the file picker. The [LibreChat configuration](ai-chat.yaml) defines the local Qwen endpoint. The [WebOS deployment and test notes](https://github.com/CC-David-CC/WebOS/blob/webos/ai-chat-live/deploy/AI-CHAT.md) cover session handoff, conversation storage, billing, and browser verification.
