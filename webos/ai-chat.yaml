@@ -4,7 +4,8 @@ interface:
   customWelcome: 'What would you like to ask Qwen?'
   endpointsMenu: false
   modelSelect: false
-  marketplace: false
+  marketplace:
+    use: false
   prompts: false
   agents: false
   bookmarks: false
