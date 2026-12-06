@@ -148,7 +148,7 @@ export function mount(host) {
     frame.style.cssText = 'width:100%;height:100%;min-height:0;border:0;flex:1';
     frame.src = '/ai-chat/c/new';
     const price = document.createElement('small');
-    price.textContent = '1 CC per completed reply';
+    price.textContent = '1 CC per completed reply · Compacting chat history costs 1 CC';
     price.style.cssText = 'display:block;padding:3px 8px;background:var(--desktop-raised)';
     element.replaceChildren(price, frame);
     const version = response.headers.get('X-WebOS-WordCraft');

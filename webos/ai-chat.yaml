@@ -1,6 +1,7 @@
 version: 1.3.19
 cache: true
 summarization:
+  model: qwen4-xfast-compact
   # Use the model window after the requested output allowance, with a single
   # margin for tokenizer differences and WebOS's document tool definitions.
   reserveRatio: 0.01
