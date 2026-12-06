@@ -1,3 +1,11 @@
+## AI Chat on ksu.codes
+
+The `webos/ai-chat` branch integrates LibreChat with the WebOS desktop. Sign in to WebOS, then open **APPs → Office → AI Chat** to chat with local Qwen. You can also launch **WordCraft** directly as a guest.
+
+[Read the guide with screenshots](webos/README.md) · [Open the WebOS desktop](https://ksu.codes/)
+
+![AI Chat on WebOS with a prompt to create a WordCraft document](webos/screenshots/ai-chat-composer.png)
+
 <p align="center">
   <a href="https://librechat.ai">
     <img src="client/public/assets/logo.svg" height="256">
