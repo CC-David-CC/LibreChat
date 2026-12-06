@@ -27,6 +27,32 @@ export function mount(host) {
     price.textContent = '1 CC per completed reply';
     price.style.cssText = 'display:block;padding:3px 8px;background:var(--desktop-raised)';
     element.replaceChildren(price, frame);
+    if (response.headers.get('X-WebOS-WordCraft') === '1') {
+      const listen = async () => {
+        while (current() && ctx.valid()) {
+          try {
+            const reply = await fetch('/ai-chat/webos-document-ticket', {
+              signal: host.signal, cache: 'no-store', credentials: 'same-origin',
+            });
+            if (!current() || !ctx.valid() || reply.status === 401) return;
+            if (reply.status === 204) continue;
+            if (!reply.ok) throw Error('WordCraft save listener unavailable.');
+            const {ticket} = await reply.json();
+            if (!/^[A-Za-z0-9_-]{43}$/.test(ticket) || !current() || !ctx.valid()) return;
+            const saved = await ctx.files.request('save-wordcraft', {resource: 'ai-chat', ticket});
+            if (saved.accepted && current() && ctx.valid() && typeof BroadcastChannel !== 'undefined') {
+              const channel = new BroadcastChannel('webos-wordcraft-saves');
+              channel.postMessage({owner, path: saved.path, sha256: saved.sha256});
+              channel.close();
+            }
+          } catch {
+            if (!current()) return;
+            await new Promise(resolve => setTimeout(resolve, 1500));
+          }
+        }
+      };
+      void listen();
+    }
   })();
   return {element, ready, dispose() { element.replaceChildren(); }};
 }

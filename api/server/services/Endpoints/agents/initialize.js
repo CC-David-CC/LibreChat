@@ -267,9 +267,11 @@ const initializeClientWithProvider = async ({
     if (!/^[A-Za-z0-9_-]{43}$/.test(turn ?? '')) {
       throw new Error('A signed WebOS chat turn is required.');
     }
+    const conversation = req.body?.conversationId;
+    const apiKey = /^[a-f0-9-]{36}$/i.test(conversation ?? '') ? turn + '.' + conversation : turn;
     const custom = req.config.endpoints.custom.map((endpoint) =>
       endpoint.name === 'Qwen' && endpoint.baseURL === endpointURL
-        ? { ...endpoint, apiKey: turn }
+        ? { ...endpoint, apiKey }
         : endpoint,
     );
     req.config = { ...req.config, endpoints: { ...req.config.endpoints, custom } };
