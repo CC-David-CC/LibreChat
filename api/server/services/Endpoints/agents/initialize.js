@@ -269,11 +269,19 @@ const initializeClientWithProvider = async ({
     }
     const conversation = req.body?.conversationId;
     const apiKey = /^[a-f0-9-]{36}$/i.test(conversation ?? '') ? turn + '.' + conversation : turn;
-    const custom = req.config.endpoints.custom.map((endpoint) =>
-      endpoint.name === 'Qwen' && endpoint.baseURL === endpointURL
-        ? { ...endpoint, apiKey }
-        : endpoint,
-    );
+    const custom = req.config.endpoints.custom.map((endpoint) => {
+      if (endpoint.name !== 'Qwen' || endpoint.baseURL !== endpointURL) {
+        return endpoint;
+      }
+      // The UI reads the configured defaults. The WebOS worker applies them when a
+      // turn omits a sampler. Duplicating them in provider modelKwargs would
+      // overwrite explicit top_p and presence_penalty values at serialization.
+      const customParams = endpoint.customParams;
+      const paramDefinitions = customParams?.paramDefinitions?.filter(
+        ({ key }) => !['temperature', 'top_p', 'presence_penalty', 'frequency_penalty'].includes(key),
+      );
+      return { ...endpoint, apiKey, customParams: { ...customParams, paramDefinitions } };
+    });
     req.config = { ...req.config, endpoints: { ...req.config.endpoints, custom } };
   }
   const appConfig = req.config;
