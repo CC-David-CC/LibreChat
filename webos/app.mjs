@@ -20,6 +20,7 @@ function conversationFiles(host, frame, ctx, owner, valid, status) {
   }
   function show(files) {
     summary.textContent = 'Files in this chat ('+files.length+')';
+    const focused = rows.contains(document.activeElement) ? document.activeElement.dataset : null;
     rows.replaceChildren();
     for (const file of files) {
       const row = document.createElement('div');
@@ -28,15 +29,36 @@ function conversationFiles(host, frame, ctx, owner, valid, status) {
       title.textContent = file.path;
       row.append(title);
       for (const [label,mode,on] of [
-        ['◉ Read',file.mode==='off'?'read':'off',file.mode!=='off'],
-        ['✎ Edit',file.mode==='edit'?'read':'edit',file.mode==='edit'],
+        ['Read',file.mode==='off'?'read':'off',file.mode!=='off'],
+        ['Edit',file.mode==='edit'?'read':'edit',file.mode==='edit'],
         ['Remove from chat','remove',null],
       ]) {
         const button = document.createElement('button');
         button.textContent = label;
         if (on !== null) {
           button.setAttribute('aria-pressed',String(on));
-          button.style.opacity = on ? '1' : '0.7';
+          const svg = document.createElementNS('http://www.w3.org/2000/svg','svg');
+          svg.setAttribute('viewBox','0 0 24 24');
+          svg.setAttribute('width','16'); svg.setAttribute('height','16');
+          svg.setAttribute('aria-hidden','true');
+          const icon = document.createElementNS(svg.namespaceURI,'path');
+          icon.setAttribute('d', label === 'Read'
+            ? 'M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12zm13 0a3 3 0 1 0-6 0 3 3 0 0 0 6 0z'
+            : 'M3 17.5V21h3.5L20 7.5 16.5 4 3 17.5zm11-11 3.5 3.5');
+          icon.setAttribute('fill','none');icon.setAttribute('stroke','currentColor');
+          icon.setAttribute('stroke-width','2');
+          svg.append(icon);
+          button.prepend(svg);
+          button.style.cssText = 'display:inline-flex;align-items:center;gap:.3rem;padding:.35rem .6rem';
+          if (on) {
+            button.style.background = '#254a60';
+            button.style.color = 'white';
+          } else {
+            button.style.background = '#414449';
+            button.style.color = '#dedede';
+          }
+          button.dataset.fileId = file.fileId;
+          button.dataset.permission = label;
         }
         button.onclick = async () => {
           const key = thread;
@@ -51,6 +73,11 @@ function conversationFiles(host, frame, ctx, owner, valid, status) {
         row.append(button);
       }
       rows.append(row);
+    }
+    if (focused) {
+      const next = [...rows.querySelectorAll('button')].find(b =>
+        b.dataset.fileId === focused.fileId && b.dataset.permission === focused.permission);
+      (next || add).focus();
     }
   }
   async function update(operation='list-chat-files',data={},notice='') {

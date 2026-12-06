@@ -490,7 +490,9 @@ function Bar({
                 disabled={disabled}
                 hasAddedConversation={hasAddedConversation}
               />
-              <TokenUsage index={index} conversation={conversation} isSubmitting={isSubmitting} />
+              {!window.location.pathname.startsWith('/ai-chat/') && (
+                <TokenUsage index={index} conversation={conversation} isSubmitting={isSubmitting} />
+              )}
             </div>
             {/* Arrives and leaves in depth. The elapsed time is not one of the
                 things that stepped aside, so it has nowhere to travel from:

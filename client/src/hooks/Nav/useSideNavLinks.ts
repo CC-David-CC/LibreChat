@@ -219,7 +219,7 @@ export default function useSideNavLinks({
       keyProvided
     ) {
       links.push({
-        title: 'com_sidepanel_parameters',
+        title: window.location.pathname.startsWith('/ai-chat/') ? 'com_ui_advanced' : 'com_sidepanel_parameters',
         label: '',
         icon: SlidersHorizontal,
         id: 'parameters',

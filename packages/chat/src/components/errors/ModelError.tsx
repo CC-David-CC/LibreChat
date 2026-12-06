@@ -58,6 +58,9 @@ export default function ModelError({ json, message }: ErrorRendererProps): React
    * text through: a gateway or proxy rejection explains itself there, and nothing generic can.
    */
   const status = readNumber(json, 'status');
+  if (status === 402 && readString(json, 'message')?.includes('You need 1 CC for a reply.')) {
+    return 'You need 1 CC for a reply. Your message is in this chat. You can retry it after adding credit.';
+  }
   const headline =
     status != null
       ? localize('com_error_upstream_model_status', { 0: status })

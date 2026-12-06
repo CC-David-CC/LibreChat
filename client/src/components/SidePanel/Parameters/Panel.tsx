@@ -23,11 +23,12 @@ import { groupParameters, hasControl } from './groups';
 import { componentMapping } from './components';
 import { logger, cn } from '~/utils';
 import Sections from './Sections';
+import TokenUsage from '~/components/Chat/Input/TokenUsage';
 
 export default function Parameters() {
   const localize = useLocalize();
   const { data: startupConfig } = useGetStartupConfig();
-  const { conversation, setConversation } = useChatContext();
+  const { conversation, setConversation, index, isSubmitting } = useChatContext();
   const { announcePolite } = useLiveAnnouncer();
   const { setOption } = useSetIndexOptions();
 
@@ -200,6 +201,12 @@ export default function Parameters() {
 
   return (
     <div className="h-auto max-w-full px-3 pt-1 pb-3">
+      {window.location.pathname.startsWith('/ai-chat/') && conversation?.conversationId && conversation.conversationId !== 'new' && (
+        <div className="flex items-center gap-2 py-2">
+          {localize('com_ui_context_usage')}
+          <TokenUsage index={index} conversation={conversation} isSubmitting={isSubmitting} />
+        </div>
+      )}
       <Sections sections={sections} setOption={setOption} conversation={conversation} />
       {/* The two share a row while their labels fit, stack when a translation is too
           long for the panel, and a label longer than the panel itself wraps. */}
