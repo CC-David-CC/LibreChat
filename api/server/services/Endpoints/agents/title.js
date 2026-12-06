@@ -3,6 +3,21 @@ const { logger } = require('@librechat/data-schemas');
 const { CacheKeys } = require('librechat-data-provider');
 const getLogStores = require('~/cache/getLogStores');
 const { saveConvo, getConvo } = require('~/models');
+const webosTitle = require('./webos-title');
+
+function withWebOSTitle(req, params) {
+  if (!process.env.WEBOS_CHAT_GATEWAY_KEY_FILE || req.user?.provider !== 'webos') {
+    return params;
+  }
+  return {
+    ...params,
+    client: {
+      options: { titleConvo: true },
+      titleConvo: async ({ text, abortController }) =>
+        abortController.signal.aborted ? undefined : webosTitle(text),
+    },
+  };
+}
 
 /**
  * Generates an Agent conversation's title without saving it; the chat hands this to the
@@ -12,7 +27,7 @@ const { saveConvo, getConvo } = require('~/models');
  * @returns {Promise<string | undefined>}
  */
 const generateTitle = (req, params) =>
-  generateAgentTitle({ logger, env: process.env }, req, params);
+  generateAgentTitle({ logger, env: process.env }, req, withWebOSTitle(req, params));
 
 /**
  * Generates and saves a title for a resumed approval turn, under the `titleMs` deadline.
@@ -29,7 +44,7 @@ const addTitle = (req, params) =>
       env: process.env,
     },
     req,
-    params,
+    withWebOSTitle(req, params),
   );
 
 module.exports = addTitle;

@@ -16,6 +16,9 @@ const { hasCapability } = require('~/server/middleware/roles/capabilities');
 
 const canDeleteAccount = async (req, res, next = () => {}) => {
   const { user } = req;
+  if (process.env.WEBOS_CHAT_GATEWAY_KEY_FILE && user?.provider === 'webos') {
+    return res.status(403).json({ message: 'Manage your account in WebOS Account Management.' });
+  }
   const { ALLOW_ACCOUNT_DELETION = true } = process.env;
   if (isEnabled(ALLOW_ACCOUNT_DELETION)) {
     return next();
