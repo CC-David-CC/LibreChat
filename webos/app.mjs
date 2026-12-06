@@ -213,6 +213,7 @@ export function mount(host) {
               if (current() && visible()) status.textContent = 'Save could not be confirmed. Check My Files for the latest version.';
               throw error;
             }
+            if (saved.retryable && visible()) status.textContent = 'Trying to save again…';
             if (saved.accepted && visible()) status.textContent = 'Changes saved to My Files.';
             if (saved.accepted && current() && ctx.valid()) void files?.refresh();
             if (saved.accepted && current() && ctx.valid() && typeof BroadcastChannel !== 'undefined') {
