@@ -55,6 +55,10 @@ export default function createPayload(submission: t.TSubmission) {
   }
 
   const payload: t.TPayload = {
+    ...(typeof document !== 'undefined' && document.documentElement.dataset.webosFileDraft &&
+      (!conversationId || conversationId === 'new') && {
+        webosFileDraft: document.documentElement.dataset.webosFileDraft,
+      }),
     ...userMessage,
     ...endpointOption,
     endpoint,

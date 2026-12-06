@@ -1,3 +1,127 @@
+function conversationFiles(host, frame, ctx, owner, valid, status) {
+  const panel = document.createElement('details');
+  const summary = document.createElement('summary');
+  const rows = document.createElement('div');
+  const add = document.createElement('button');
+  summary.textContent = 'Files in this chat';
+  add.textContent = 'Add from My Files';
+  panel.append(summary, add, rows);
+  panel.style.cssText = 'padding:0.4rem 0.75rem;max-height:32vh;overflow:auto';
+  let thread;
+  let draft;
+  let displayedPath;
+  let serial = 0;
+  const request = (operation, data = {}) => ctx.files.request(operation, {resource:'ai-chat',thread,...data});
+  function route() {
+    return frame.contentWindow.location.pathname.match(/^\/ai-chat\/c\/(new|[a-f0-9-]{36})\/?$/i)?.[1];
+  }
+  function active(key) {
+    return valid() && key === thread && route() === displayedPath;
+  }
+  function show(files) {
+    summary.textContent = 'Files in this chat ('+files.length+')';
+    rows.replaceChildren();
+    for (const file of files) {
+      const row = document.createElement('div');
+      row.style.cssText = 'display:flex;align-items:center;gap:.5rem;flex-wrap:wrap;padding:.25rem 0';
+      const title = document.createElement('span');
+      title.textContent = file.path;
+      row.append(title);
+      for (const [label,mode,on] of [
+        ['◉ Read',file.mode==='off'?'read':'off',file.mode!=='off'],
+        ['✎ Edit',file.mode==='edit'?'read':'edit',file.mode==='edit'],
+        ['Remove from chat','remove',null],
+      ]) {
+        const button = document.createElement('button');
+        button.textContent = label;
+        if (on !== null) {
+          button.setAttribute('aria-pressed',String(on));
+          button.style.opacity = on ? '1' : '0.7';
+        }
+        button.onclick = async () => {
+          const key = thread;
+          if (mode === 'remove' && !await host.ui.confirm(
+            'Your file stays in My Files. Earlier messages may still contain text from it.',
+            {title:'Remove from chat?',confirmLabel:'Remove from chat',signal:host.signal})) return;
+          if (!active(key)) return;
+          await update('change-chat-access',{fileId:file.fileId,mode}, {
+            remove:'File removed from this chat.',off:'Read and edit are off.',read:'Chat can read this file. Editing is off.',edit:'Chat can read and edit this file.'
+          }[mode]);
+        };
+        row.append(button);
+      }
+      rows.append(row);
+    }
+  }
+  async function update(operation='list-chat-files',data={},notice='') {
+    const key = thread;
+    if (!key || !active(key)) return;
+    const generation = ++serial;
+    try {
+      const result = await request(operation,data);
+      if (active(key) && generation === serial) {
+        show(result.files);
+        if (notice) status.textContent = notice;
+      }
+    } catch (error) {
+      if (active(key)) status.textContent = error.message || 'Your files could not be loaded.';
+    }
+  }
+  function sync() {
+    if (!valid()) return;
+    const path = route();
+    if (path === displayedPath) return;
+    displayedPath = path;
+    rows.replaceChildren();
+    status.textContent = '';
+    summary.textContent = 'Files in this chat';
+    draft = path === 'new' ? crypto.randomUUID() : undefined;
+    thread = draft ? 'draft/'+draft : path;
+    delete frame.contentDocument.documentElement.dataset.webosFileDraft;
+    add.disabled = !thread;
+    if (thread && !draft) void update();
+  }
+  add.onclick = async () => {
+    sync();
+    const key = thread;
+    try {
+      const path = await host.storage.pickAccountFile({extensions:['.docx','.txt','.md'],signal:host.signal});
+      if (!path || !active(key)) return;
+      if (draft) frame.contentDocument.documentElement.dataset.webosFileDraft = draft;
+      await update('share-chat-file',{path:path.slice(1)},'File added to this chat.');
+    } catch (error) { if (active(key)) status.textContent = error.message; }
+  };
+  function attach() {
+    displayedPath = undefined;
+    sync();
+    const doc = frame.contentDocument;
+    doc.addEventListener('click',async event => {
+      const link = event.target.closest?.('a[href]');
+      if (!link) return;
+      const url = new URL(link.href);
+      const match = url.origin === location.origin && url.pathname.match(/^\/ai-chat\/webos-report\/([a-f0-9-]{36})$/i);
+      if (!match) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      sync();
+      const key = thread;
+      try {
+        const file = await request('open-chat-report',{turn:match[1]});
+        if (active(key)) host.desktop.openAccountFile('wordcraft',{...file,owner},{matchAppOnly:true});
+      } catch { if (active(key)) status.textContent = 'This report could not be opened. Check My Files.'; }
+    },{capture:true,signal:host.signal});
+    const style = doc.createElement('style');
+    style.textContent = 'a[href*="/ai-chat/webos-report/"]{display:inline-flex;padding:.55rem .9rem;border:1px solid currentColor;border-radius:.6rem;font-weight:600}';
+    doc.head.append(style);
+  }
+  frame.addEventListener('load',attach,{signal:host.signal});
+  if (frame.contentDocument?.readyState === 'complete') attach();
+  const timer = setInterval(sync,350);
+  host.signal.addEventListener('abort',()=>clearInterval(timer),{once:true});
+  panel.addEventListener('toggle',()=>{if(panel.open) void update();});
+  return {panel,refresh:()=>{sync();return update();}};
+}
+
 export function mount(host) {
   const session = host.session();
   const owner = host.storage.signedInSubject();
@@ -27,7 +151,8 @@ export function mount(host) {
     price.textContent = '1 CC per completed reply';
     price.style.cssText = 'display:block;padding:3px 8px;background:var(--desktop-raised)';
     element.replaceChildren(price, frame);
-    if (response.headers.get('X-WebOS-WordCraft') === '1') {
+    const version = response.headers.get('X-WebOS-WordCraft');
+    if (version === '1' || version === '2') {
       const toolbar = document.createElement('div');
       const status = document.createElement('span');
       status.setAttribute('role', 'status');
@@ -54,7 +179,9 @@ export function mount(host) {
         input.focus();
         status.textContent = 'Selected '+selected.path;
       };
-      for (const [label,mode] of [['Reference WebOS File','reference'],['Edit WebOS File','edit']]) {
+      const files = version === '2' ? conversationFiles(host,frame,ctx,owner,()=>current() && ctx.valid(),status) : null;
+      if (files) toolbar.append(files.panel);
+      else for (const [label,mode] of [['Reference WebOS File','reference'],['Edit WebOS File','edit']]) {
         const button = document.createElement('button');
         button.type = 'button'; button.textContent = label;
         button.onclick = async () => {
@@ -75,9 +202,19 @@ export function mount(host) {
             if (!current() || !ctx.valid() || reply.status === 401) return;
             if (reply.status === 204) continue;
             if (!reply.ok) throw Error('WordCraft save listener unavailable.');
-            const {ticket} = await reply.json();
+            const {ticket,thread} = await reply.json();
             if (!/^[A-Za-z0-9_-]{43}$/.test(ticket) || !current() || !ctx.valid()) return;
-            const saved = await ctx.files.request('save-wordcraft', {resource: 'ai-chat', ticket});
+            const visible = () => thread && frame.contentWindow.location.pathname === '/ai-chat/c/'+thread;
+            if (visible()) status.textContent = 'Saving…';
+            let saved;
+            try {
+              saved = await ctx.files.request('save-wordcraft', {resource:'ai-chat',ticket});
+            } catch (error) {
+              if (current() && visible()) status.textContent = 'Save could not be confirmed. Check My Files for the latest version.';
+              throw error;
+            }
+            if (saved.accepted && visible()) status.textContent = 'Changes saved to My Files.';
+            if (saved.accepted && current() && ctx.valid()) void files?.refresh();
             if (saved.accepted && current() && ctx.valid() && typeof BroadcastChannel !== 'undefined') {
               const channel = new BroadcastChannel('webos-wordcraft-saves');
               channel.postMessage({owner, path: saved.path, sha256: saved.sha256});
