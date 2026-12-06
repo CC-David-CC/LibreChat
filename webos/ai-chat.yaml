@@ -20,3 +20,12 @@ endpoints:
         fetch: false
       modelDisplayLabel: Qwen
       titleConvo: false
+      tokenConfig:
+        qwen4-xfast: { context: 400000, prompt: 0, completion: 0 }
+      dropParams: [reasoning_effort, reasoning_summary, reasoning_mode, reasoning_context, verbosity, web_search, useResponsesApi, imageDetail]
+      customParams:
+        reasoningFormat: disabled
+        paramDefinitions:
+          - { key: temperature, label: Temperature, type: number, component: slider, optionType: model, default: 0.7, range: { min: 0, max: 2, step: 0.01 } }
+          - { key: top_p, label: Top P, type: number, component: slider, optionType: model, default: 0.8, range: { min: 0, max: 1, step: 0.01 } }
+          - { key: presence_penalty, label: Presence penalty, type: number, component: slider, optionType: model, default: 1.5, range: { min: -2, max: 2, step: 0.01 } }
