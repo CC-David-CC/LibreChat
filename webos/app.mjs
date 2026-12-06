@@ -28,6 +28,44 @@ export function mount(host) {
     price.style.cssText = 'display:block;padding:3px 8px;background:var(--desktop-raised)';
     element.replaceChildren(price, frame);
     if (response.headers.get('X-WebOS-WordCraft') === '1') {
+      const toolbar = document.createElement('div');
+      const status = document.createElement('span');
+      status.setAttribute('role', 'status');
+      const choose = async mode => {
+        const threadPath = frame.contentWindow.location.pathname;
+        const thread = /^\/ai-chat\/c\/(new|[a-f0-9-]{36})\/?$/i.exec(threadPath)?.[1];
+        if (!thread) throw Error('Open a conversation first.');
+        const active = () => current() && ctx.valid() && frame.contentWindow.location.pathname === threadPath;
+        const picked = await host.storage.pickAccountFile({extensions:['.docx','.txt','.md'],signal:host.signal});
+        if (!picked || !active()) return;
+        const selected = await ctx.files.request('select-wordcraft-file',
+          {resource:'ai-chat', path:picked.slice(1), mode, thread});
+        if (!active()) return;
+        const child = frame.contentWindow;
+        const input = child.document.querySelector('textarea[data-testid="text-input"]');
+        if (!input || input.disabled) throw Error('Open the chat composer and select the file again.');
+        // Use the native control setter and input event so LibreChat records the selection in its draft.
+        const set = Object.getOwnPropertyDescriptor(child.HTMLTextAreaElement.prototype, 'value').set;
+        const selection = selected.selection ? '\n[webos-edit-selection]: urn:webos:selection:'+selected.selection : '';
+        const block = 'Reference from WebOS Files ('+(mode==='edit'?'edit original':'read only')+'): '+
+          selected.path+'\n<webos-file-content>\n'+selected.text+'\n</webos-file-content>'+selection;
+        set.call(input, [input.value, block].filter(Boolean).join('\n\n')+'\n\n');
+        input.dispatchEvent(new child.Event('input',{bubbles:true}));
+        input.focus();
+        status.textContent = 'Selected '+selected.path;
+      };
+      for (const [label,mode] of [['Reference WebOS File','reference'],['Edit WebOS File','edit']]) {
+        const button = document.createElement('button');
+        button.type = 'button'; button.textContent = label;
+        button.onclick = async () => {
+          button.disabled = true;
+          try { await choose(mode); } catch (error) { if (current()) status.textContent = error.message; }
+          finally { button.disabled = false; }
+        };
+        toolbar.append(button);
+      }
+      toolbar.append(status);
+      element.insertBefore(toolbar, frame);
       const listen = async () => {
         while (current() && ctx.valid()) {
           try {
