@@ -1,0 +1,21 @@
+version: 1.3.19
+cache: true
+interface:
+  customWelcome: 'What would you like to ask Qwen?'
+  endpointsMenu: false
+  modelSelect: false
+  marketplace: false
+  prompts: false
+  agents: false
+  bookmarks: false
+  multiConvo: false
+endpoints:
+  custom:
+    - name: Qwen
+      apiKey: local-worker
+      baseURL: http://127.0.0.1:28149/v1
+      models:
+        default: [qwen4-xfast]
+        fetch: false
+      modelDisplayLabel: Qwen
+      titleConvo: false

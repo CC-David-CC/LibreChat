@@ -442,6 +442,10 @@ const startServer = async () => {
   /* Middleware */
   app.use(createProductTrackingMiddleware(appConfig.config?.telemetry));
   app.use(requestContextMiddleware);
+  if (process.env.WEBOS_CHAT_GATEWAY_KEY_FILE) {
+    const webosIdentity = require('./middleware/webosIdentity');
+    app.use('/api', webosIdentity(process.env.WEBOS_CHAT_GATEWAY_KEY_FILE));
+  }
   app.use('/api/agents/chat', agentStartupIngressMiddleware);
   app.use(metricsMiddleware);
   app.use(noIndex);
