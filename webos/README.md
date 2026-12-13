@@ -42,3 +42,22 @@ Under **Advanced**, open the context meter and choose **Compact context** to sum
 ## For maintainers
 
 The [WebOS app launcher](app.mjs) handles signed-in launch and the file picker. The [LibreChat configuration](ai-chat.yaml) defines the local Qwen endpoint. The [WebOS deployment and test notes](https://github.com/CC-David-CC/WebOS/blob/webos/ai-chat-live/deploy/AI-CHAT.md) cover session handoff, conversation storage, billing, and browser verification.
+
+## WebOS first-use checks on December 13, 2026
+
+An initial **AI Chat is unavailable** page can be retried without launching a
+second chat session. The button loads the opening page once. It never repeats
+a prompt. File controls wait until the embedded editor is available. If a
+later navigation fails, check your draft before leaving the window.
+
+The local test used a synthetic conversation, account grants and inference
+responses. It checked a failed launch, a manual retry, a slow editor, file
+selection, sharing failures, permission changes, recall and removing access
+while keeping the source. No paid generation was sent. There were no registered
+WebOS desktop commands for this integration. The check depends on the
+embedded composer retaining its existing `text-input` marker.
+
+The local WebOS checks used Chromium 141 with an Intel UHD 620 and with
+SwiftShader software rendering at 390 and 1366 CSS pixels. An 820 pixel
+layout ran in software. Touch was emulated. Physical phones and assistive
+technology still need separate trials.

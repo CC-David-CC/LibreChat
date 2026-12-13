@@ -1,3 +1,64 @@
+const controlHeight = globalThis.matchMedia?.('(any-pointer: coarse)')?.matches ? '44px' : '28px';
+const startPath = '/ai-chat/c/new';
+
+// A slow or empty LibreChat shell is not evidence of failure. Only the
+// gateway's plain-text error on the initial GET offers a manual retry.
+function watchLaunch(frame, signal, valid, connect) {
+  let observer, notice;
+  let initial = true;
+  function loaded() {
+    if (!valid()) return;
+    const doc = frame.contentDocument;
+    if (doc?.URL === 'about:blank') return;
+    observer?.disconnect();
+    notice?.remove();
+    notice = undefined;
+    frame.hidden = false;
+    const canRetry = initial;
+    initial = false;
+    if (!doc || new URL(doc.URL).origin !== location.origin) return;
+    const unavailable = () => doc.URL === location.origin + startPath &&
+      doc.contentType === 'text/plain' && doc.body?.textContent.trim() === 'AI Chat is unavailable.';
+    if (canRetry && unavailable()) {
+      notice = document.createElement('div');
+      notice.style.cssText = 'padding:1rem';
+      const message = document.createElement('p');
+      message.setAttribute('role','status');
+      message.textContent = 'AI Chat is unavailable. Retrying opens the chat without sending a message.';
+      const retry = document.createElement('button');
+      retry.type = 'button';
+      retry.textContent = 'Retry';
+      retry.style.minHeight = controlHeight;
+      retry.onclick = () => {
+        if (retry.disabled || !valid() || frame.contentDocument !== doc || !unavailable()) return;
+        retry.disabled = true;
+        message.textContent = 'Opening AI Chat…';
+        initial = true;
+        frame.src = startPath;
+      };
+      notice.append(message, retry);
+      frame.hidden = true;
+      frame.before(notice);
+      return;
+    }
+    if (doc.contentType !== 'text/html') return;
+    function checkComposer() {
+      if (!valid() || frame.contentDocument !== doc) return;
+      const input = doc.querySelector('[data-testid="text-input"]');
+      if (!input || input.disabled || input.readOnly || input.getAttribute('aria-disabled') === 'true') return;
+      observer.disconnect();
+      frame.removeEventListener('load', loaded);
+      connect();
+    }
+    observer = new MutationObserver(checkComposer);
+    observer.observe(doc.documentElement, {childList:true, subtree:true, attributes:true,
+      attributeFilter:['data-testid','disabled','readonly','aria-disabled']});
+    checkComposer();
+  }
+  frame.addEventListener('load',loaded,{signal});
+  signal.addEventListener('abort',()=>observer?.disconnect(),{once:true});
+}
+
 function conversationFiles(host, frame, ctx, owner, valid, status) {
   const panel = document.createElement('details');
   const summary = document.createElement('summary');
@@ -5,6 +66,8 @@ function conversationFiles(host, frame, ctx, owner, valid, status) {
   const add = document.createElement('button');
   summary.textContent = 'Files in this chat';
   add.textContent = 'Add from My Files';
+  summary.style.lineHeight = controlHeight;
+  add.style.minHeight = controlHeight;
   panel.append(summary, add, rows);
   panel.style.cssText = 'padding:0.4rem 0.75rem;max-height:32vh;overflow:auto';
   let thread;
@@ -27,6 +90,9 @@ function conversationFiles(host, frame, ctx, owner, valid, status) {
       row.style.cssText = 'display:flex;align-items:center;gap:.5rem;flex-wrap:wrap;padding:.25rem 0';
       const title = document.createElement('span');
       title.textContent = file.path;
+      title.style.overflowWrap = 'anywhere';
+      row.setAttribute('role','group');
+      row.setAttribute('aria-label',file.path);
       row.append(title);
       for (const [label,mode,on] of [
         ['Read',file.mode==='off'?'read':'off',file.mode!=='off'],
@@ -60,6 +126,7 @@ function conversationFiles(host, frame, ctx, owner, valid, status) {
           button.dataset.fileId = file.fileId;
           button.dataset.permission = label;
         }
+        button.style.minHeight = controlHeight;
         button.onclick = async () => {
           const key = thread;
           if (mode === 'remove' && !await host.ui.confirm(
@@ -173,13 +240,15 @@ export function mount(host) {
     frame.title = 'AI Chat';
     frame.referrerPolicy = 'no-referrer';
     frame.style.cssText = 'width:100%;height:100%;min-height:0;border:0;flex:1';
-    frame.src = '/ai-chat/c/new';
+    frame.src = startPath;
     const price = document.createElement('small');
-    price.textContent = '1 CC per completed reply · Compacting chat history costs 1 CC';
+    price.textContent = '1\u00a0CC per completed reply · 1\u00a0CC to compact history';
     price.style.cssText = 'display:block;padding:3px 8px;background:var(--desktop-raised)';
-    element.replaceChildren(price, frame);
     const version = response.headers.get('X-WebOS-WordCraft');
-    if (version === '1' || version === '2') {
+    watchLaunch(frame, host.signal, () => current() && ctx.valid() && element.contains(frame), connectFiles);
+    element.replaceChildren(price, frame);
+    function connectFiles() {
+      if (version !== '1' && version !== '2') return;
       const toolbar = document.createElement('div');
       const status = document.createElement('span');
       status.setAttribute('role', 'status');
@@ -211,6 +280,7 @@ export function mount(host) {
       else for (const [label,mode] of [['Reference WebOS File','reference'],['Edit WebOS File','edit']]) {
         const button = document.createElement('button');
         button.type = 'button'; button.textContent = label;
+        button.style.minHeight = controlHeight;
         button.onclick = async () => {
           button.disabled = true;
           try { await choose(mode); } catch (error) { if (current()) status.textContent = error.message; }
