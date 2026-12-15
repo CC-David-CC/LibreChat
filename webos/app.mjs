@@ -1,3 +1,55 @@
+function meterPanel(frame,host,current){
+  const price=document.createElement('details');
+  price.style.cssText='display:block;padding:5px 10px;background:var(--desktop-raised);font-size:13px;max-height:35vh;overflow:auto';
+  const summary=document.createElement('summary');
+  summary.style.cursor='pointer';
+  const receipt=document.createElement('div'), rates=document.createElement('div');
+  const line=(el,value)=>{const p=document.createElement('div');p.style.margin='6px 0';p.textContent=value;el.append(p)};
+  price.append(summary,receipt,rates);
+  summary.textContent='Metered in CC · Token prices and receipts';
+  let last='',lastCheck=0,loading=false,available=false;
+  const chat=()=>frame.contentWindow?.location.pathname.match(/^\/ai-chat\/c\/([a-f0-9-]{36})$/)?.[1]||'';
+  const labels=items=>items.map(n=>(n??0).toLocaleString()).join(' / ');
+  const get=async path=>{
+    const r=await fetch('/ai-chat/webos-'+path,{cache:'no-store',signal:host.signal});
+    if(!r.ok) throw Error();
+    return r.json();
+  };
+  async function refresh(force=false){
+    if(!current()||loading||!frame.isConnected)return;
+    const id=chat();
+    if(id!==last){
+      last=id;lastCheck=0;receipt.replaceChildren();
+      summary.textContent='Metered in CC · Token prices and receipts';
+    }
+    if(!force&&Date.now()-lastCheck<6000)return;
+    lastCheck=Date.now();loading=true;
+    try {
+      if(!available) {
+        const prices=await get('rates');
+        rates.replaceChildren();
+        line(rates,'CC per 1,000 tokens · Resident / RAM / disk / fresh input / output');
+        for(const [group,r] of Object.entries(prices))line(rates,group+'  ·  '+labels([r.resident,r.ram,r.disk,r.input,r.output]));
+        line(rates,'Auto uses the selected GPU rate. Credit is reserved for the token limit, then settled on actual usage. Compaction and partial work on cancellation can also cost CC.');
+        available=true;
+      }
+      if(!id)return;
+      const rows=await get('receipts?id='+id);
+      if(!current()||id!==chat())return;
+      receipt.replaceChildren();
+      const total=rows.reduce((a,r)=>a+(r.pending?0:r.cc),0);
+      const heading=rows.length===100?'Last 100 requests':'Chat';
+      summary.textContent=rows.length?heading+' · '+total.toLocaleString()+' CC'+(rows.some(r=>r.pending)?' · Pending':'')+' · Receipts and rates':'Metered in CC · Token prices and receipts';
+      if(rows.length)line(receipt,'Tokens · Resident / RAM / disk / fresh input / output');
+      for(const r of rows)line(receipt,(r.pending?'Pending':r.cc.toLocaleString()+' CC · '+r.status)+' · '+r.grp+' · '+labels([r.resident,r.host_ram,r.local_disk,r.evaluated,r.accepted]));
+    } catch {summary.textContent='Metered in CC · Pricing or receipts unavailable';}
+    finally {loading=false;}
+  }
+  const timer=setInterval(()=>refresh(),1200);
+  host.signal.addEventListener('abort',()=>clearInterval(timer),{once:true});
+  price.ontoggle=()=>{if(price.open)refresh(true)};
+  return price;
+}
 const controlHeight = globalThis.matchMedia?.('(any-pointer: coarse)')?.matches ? '44px' : '28px';
 const startPath = '/ai-chat/c/new';
 
@@ -232,7 +284,7 @@ export function mount(host) {
     if (!current() || !ctx.valid()) return;
     if (!/^[A-Za-z0-9_-]{43}$/.test(ticket ?? '')) throw Error('Invalid AI Chat launch.');
     const response = await fetch('/ai-chat/webos-session', {
-      method: 'POST', body: ticket, credentials: 'same-origin', cache: 'no-store', signal: host.signal,
+      method: 'POST', headers:{'X-Chat-Pricing':'metered-v1'}, body: ticket, credentials: 'same-origin', cache: 'no-store', signal: host.signal,
     });
     if (!current() || !ctx.valid()) return;
     if (!response.ok) throw Error('AI Chat could not open this WebOS session.');
@@ -241,9 +293,7 @@ export function mount(host) {
     frame.referrerPolicy = 'no-referrer';
     frame.style.cssText = 'width:100%;height:100%;min-height:0;border:0;flex:1';
     frame.src = startPath;
-    const price = document.createElement('small');
-    price.textContent = '1\u00a0CC per completed reply · 1\u00a0CC to compact history';
-    price.style.cssText = 'display:block;padding:3px 8px;background:var(--desktop-raised)';
+    const price = meterPanel(frame,host,current);
     const version = response.headers.get('X-WebOS-WordCraft');
     watchLaunch(frame, host.signal, () => current() && ctx.valid() && element.contains(frame), connectFiles);
     element.replaceChildren(price, frame);
