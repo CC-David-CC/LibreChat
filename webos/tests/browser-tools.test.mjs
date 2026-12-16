@@ -18,8 +18,10 @@ function fixture(t) {
   t.after(()=>{abort.abort();delete globalThis.window;delete globalThis.location;delete globalThis.WebSocket;});
   const host = {signal:abort.signal,assistantCommands:scope=>Object.assign(async(action,request,c)=>{
     if (!await scope(c))return null;
-    state.calls.push({action,request,signal:c.signal,navigation:c.navigationSignal});
+    state.calls.push({action,request,signal:c.signal,navigation:c.navigationSignal,conversion:c.conversionConsent});
     if (state.wait) await state.wait;
+    if (state.audio && action==='list') return state.audio;
+    if (state.audio && action==='execute' && c.conversionConsent===1) return {status:'prepared'};
     if (state.blank && request.explicitBlank && action==='execute') return state.blank;
     if (c.listingTicket) {
       state.ticket=c.listingTicket;
@@ -182,6 +184,63 @@ test('the first turn uses a separate nonce only for the local chat POST',async t
   s.abort.abort();
   win.fetch('api/agents/chat',post);
   assert.deepEqual(sent,[thread,undefined,undefined,thread,undefined]);
+});
+
+test('only a saved, matching, single-use Files offer can prepare a conversion',async t=>{
+  for (const mode of ['success','wrong','args','draft','replay','thread','stop','pending','close','revision','offer','legacy']) {
+    const s=fixture(t);
+    s.policy.applications=true;
+    if(mode==='draft')s.thread='draft/'+thread;
+    await s.bridge.refresh();
+    const [socket]=s.sockets, turnId='c'.repeat(32);
+    const list=crypto.randomUUID(),path='Audio/take.wav';
+    const hash=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(list+'\0'+path));
+    const digest=Array.from(new Uint8Array(hash),b=>b.toString(16).padStart(2,'0')).join('');
+    const commands=[{appId:'files',windowId:'2',id:'inspect-folder'},{appId:'files',windowId:'2',id:'review-convert'}];
+    s.audio={id:list,commands,conversionConsent:mode==='legacy'?0:1,
+      convertOffers:[{index:mode==='offer'?0:1,revision:5,digest}]};
+    await socket.call({id:'catalog',thread:s.thread,request:{turn:turnId}});
+    const listing=socket.responses[0].result;
+    if (['legacy','draft','offer'].includes(mode)) {
+      assert.equal(listing,null);
+      s.bridge.stop();
+      continue;
+    }
+    assert.equal(listing.conversionWrapper,1);
+    assert.equal(s.calls[0].conversion,1);
+    assert.ok(!JSON.stringify(listing).includes(path));
+    const args={path,revision:5,format:'flac'};
+    if(mode==='wrong')args.path='Audio/hidden.wav';
+    if(mode==='revision')args.revision=6;
+    if(mode==='args')args.name='overwrite.flac';
+    const request={turn:turnId,id:list,index:1,args};
+    let finish;
+    if(['stop','close'].includes(mode))s.wait=new Promise(resolve=>finish=resolve);
+    const active=socket.call({id:'review',action:'execute',thread:mode==='thread'?'different':thread,request});
+    const cancel=(type='cancel-convert',extra={})=>socket.call({id:'review',type,...extra});
+    if(mode==='pending')await cancel();
+    if(finish){
+      while(s.calls.length<2)await turn();
+      const signal=s.calls[1].signal;
+      assert.notEqual(signal,s.calls[0].signal);
+      await cancel('cancel-blank');
+      await cancel('cancel-convert',{revision:'another'});
+      assert.equal(signal.aborted,false);
+      if(mode==='stop')await cancel();
+      else s.bridge.stop();
+      assert.equal(signal.aborted,true);
+      finish();
+    }
+    await active;
+    if(mode==='replay')await socket.call({id:'another',action:'execute',request});
+    if(['stop','pending','close','thread'].includes(mode))assert.equal(socket.responses.length,1);
+    if(['success','replay'].includes(mode)){
+      assert.equal(s.calls.length,2);
+      assert.deepEqual(socket.responses[1].result,{status:'prepared'});
+      assert.ok(s.calls[1].signal.aborted);
+    }else if(!finish)assert.equal(s.calls.length,1);
+    s.bridge.stop();
+  }
 });
 
 test('withdraw only the pending blank confirmation on the issuing socket',async t=>{

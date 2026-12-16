@@ -512,11 +512,11 @@ export function browserToolBridge(host, ctx, current, route, notice=()=>{}) {
       // A reconnect or a navigation gets a fresh inspection scope, even on a return to this thread.
       const fileScopeKey = JSON.stringify([thread, revision, crypto.randomUUID()]);
       const pendingBlanks = new Map();
-      // Only a pending explicit blank launch can use a child signal.
-      const blankSignals = new WeakSet();
+      const conversions = new Map(), pendingConversions = new Map();
+      const scopedSignals = new WeakSet();
       const scope = async context => {
         const signal = context.signal;
-        if ((signal !== c.signal && !blankSignals.has(signal)) || signal.aborted || !active(c)) return null;
+        if ((signal !== c.signal && !scopedSignals.has(signal)) || signal.aborted || !active(c)) return null;
         const policy = await permissions(c);
         if (!policy || policy.revision !== revision || signal.aborted || !active(c)) return null;
         return {key:JSON.stringify([thread,revision,context.turn]), fileScopeKey, calculator:policy.calculator===true,
@@ -572,9 +572,9 @@ export function browserToolBridge(host, ctx, current, route, notice=()=>{}) {
         if (data?.type === 'listing-claim') return acceptClaim?.(data);
         const id = data?.id;
         if (typeof id !== 'string' || !id || id.length > 128) return;
-        if (data.type === 'cancel-blank') {
+        if (data.type === 'cancel-blank' || data.type === 'cancel-convert') {
           if (data.thread === thread && data.revision === revision)
-            pendingBlanks.get(id)?.abort();
+            (data.type === 'cancel-blank' ? pendingBlanks : pendingConversions).get(id)?.abort();
           return;
         }
         if (seen.has(id)) return;
@@ -583,13 +583,28 @@ export function browserToolBridge(host, ctx, current, route, notice=()=>{}) {
         let result = null, withdrawn = false;
         const context={signal:c.signal,thread,draft,turn:data.request?.turn};
         const blank = ['document-editor','spreadsheet'].includes(data.request?.explicitBlank);
+        const canConvert = !draft && !blank && typeof AbortSignal.any === 'function';
+        const offer = data.action === 'execute' && conversions.get(data.request?.id);
+        const conversion = offer && offer.index === data.request?.index;
+        let timer;
+        if (canConvert && data.action === 'list') context.conversionConsent = 1;
+        if (conversion) {
+          if (!canConvert || offer.used || context.turn !== offer.turn || performance.now() >= offer.expires ||
+              data.thread !== thread || data.revision !== revision) return;
+          offer.used = true;
+          const controller = new AbortController();
+          pendingConversions.set(id,controller);
+          context.signal = AbortSignal.any([c.signal,controller.signal]);
+          scopedSignals.add(context.signal);
+          timer = setTimeout(() => controller.abort(),28000);
+        }
         if (blank && data.action === 'execute') {
           if (typeof AbortSignal.any !== 'function') return;
           const controller = new AbortController();
           context.signal = AbortSignal.any([c.signal,controller.signal]);
           context.navigationSignal = c.navigation.signal;
           pendingBlanks.set(id,controller);
-          blankSignals.add(context.signal);
+          scopedSignals.add(context.signal);
           if (draft) {
             if (c.blankAttempted) c.ambiguousReturn = true;
             c.blankAttempted = true;
@@ -601,17 +616,50 @@ export function browserToolBridge(host, ctx, current, route, notice=()=>{}) {
           if (!active(c) || context.signal.aborted) return;
           if (/^[a-f0-9]{32}$/.test(context.turn) && data.thread === thread && data.revision === revision &&
               ['list','execute'].includes(data.action) && await scope(context)) {
+            if (conversion) {
+              const {args} = data.request;
+              if (Object.keys(data.request).length !== 4 || !args || typeof args !== 'object' || Array.isArray(args) ||
+                  Object.keys(args).length !== 3 || typeof args.path !== 'string' || args.path.length > 2048 ||
+                  !Number.isSafeInteger(args.revision) || args.revision < 0 ||
+                  !(args.format === 'wav' && /\.flac$/i.test(args.path) ||
+                    args.format === 'flac' && /\.wav$/i.test(args.path))) throw Error('Invalid recording.');
+              const bytes = new TextEncoder().encode(data.request.id+'\0'+args.path);
+              const hash = await crypto.subtle.digest('SHA-256',bytes);
+              const digest = Array.from(new Uint8Array(hash),b=>b.toString(16).padStart(2,'0')).join('');
+              if (context.signal.aborted || !active(c) || performance.now() >= offer.expires ||
+                  offer.rows.filter(row=>row.digest===digest && row.revision===args.revision).length !== 1)
+                throw Error('List this recording in Files again.');
+              context.conversionConsent = 1;
+            }
             if (draft && data.action==='execute' && data.listingProof===true && /^[a-f0-9]{32}$/.test(id))
               context.listingTicket=Object.freeze({});
             const reply = await commands(data.action,data.request,context);
-            if (await scope(context)) result = reply ?? null;
+            if (await scope(context)) {
+              if (data.action === 'list' && Array.isArray(reply?.commands) &&
+                  reply.commands.some(cmd=>cmd.id==='review-convert')) {
+                const indexes = reply.commands.flatMap((cmd,i)=>cmd.id==='review-convert'?[i]:[]);
+                const index = indexes[0], command = reply.commands[index];
+                if (!canConvert || !active(c) || indexes.length !== 1 || command.appId !== 'files' ||
+                    !command.windowId || command.windowId === 'new' || typeof reply.id !== 'string' ||
+                    !reply.id || conversions.has(reply.id) || reply.conversionConsent !== 1 ||
+                    !Array.isArray(reply.convertOffers) || !reply.convertOffers.length || reply.convertOffers.length > 50 ||
+                    !reply.convertOffers.every(row=>row?.index===index)) throw Error('Invalid conversion offer.');
+                if (conversions.size >= 32) conversions.delete(conversions.keys().next().value);
+                conversions.set(reply.id,{index,turn:context.turn,expires:performance.now()+120000,used:false,
+                  rows:reply.convertOffers.map(({revision,digest})=>({revision,digest}))});
+                result = {...reply,conversionWrapper:1};
+              } else result = reply ?? null;
+            }
           }
         } catch { /* Deny on transport, permission or command errors. */ }
         finally {
           withdrawn = context.signal.aborted;
+          clearTimeout(timer);
+          pendingConversions.get(id)?.abort();
+          pendingConversions.delete(id);
           pendingBlanks.get(id)?.abort();
           pendingBlanks.delete(id);
-          blankSignals.delete(context.signal);
+          scopedSignals.delete(context.signal);
         }
         if (!active(c) || withdrawn || socket.readyState !== 1) return;
         backoff = 1000;
