@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {browserToolBridge} from '../app.mjs';
+import {browserToolBridge,bindToolDraft} from '../app.mjs';
 
 const thread = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const turn = () => new Promise(resolve=>setImmediate(resolve));
@@ -102,4 +102,35 @@ test('transient disconnect rechecks permissions and reconnects after backoff',as
   assert.equal(s.sockets.length,1);
   await new Promise(resolve=>setTimeout(resolve,1100));
   assert.equal(s.sockets.length,2);
+});
+
+test('the first turn uses a separate nonce only for the local chat POST',async t=>{
+  const s=fixture(t);
+  const sent=[];
+  const win={document:{baseURI:'https://desktop.invalid/ai-chat/'},
+    fetch:(input,opts)=>sent.push(opts?.headers?.get('X-WebOS-Tool-Draft')),
+    XMLHttpRequest:class {
+      open(){}
+      setRequestHeader(name,id){assert.equal(name,'X-WebOS-Tool-Draft');this.id=id;}
+      send(){sent.push(this.id);}
+    }};
+  bindToolDraft(win,s.abort.signal,()=>thread);
+  const post={method:'POST'};
+  win.fetch('api/agents/chat',post);
+  win.fetch('https://elsewhere.invalid/ai-chat/api/agents/chat',post);
+  win.fetch('api/agents/chat');
+  const req=new win.XMLHttpRequest();
+  req.open('POST','/ai-chat/api/agents/chat/Qwen');
+  req.send();
+  s.thread='draft/'+thread;
+  await s.bridge.refresh();
+  const [socket]=s.sockets;
+  assert.equal(socket.url,'wss://desktop.invalid/ai-chat/webos-tools?draft='+thread);
+  await socket.call({id:'saved',thread});
+  await socket.call({id:'draft',thread:s.thread});
+  assert.equal(socket.responses[0].result,null);
+  assert.equal(socket.responses[1].result.id,'token');
+  s.abort.abort();
+  win.fetch('api/agents/chat',post);
+  assert.deepEqual(sent,[thread,undefined,undefined,thread,undefined]);
 });

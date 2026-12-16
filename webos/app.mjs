@@ -380,6 +380,48 @@ function conversationFiles(host, frame, ctx, owner, valid, status, clearContext)
   return {panel,refresh:()=>{sync();return update();}};
 }
 
+// Correlate just the initiating new-chat POST with its originating desktop.
+// The file draft and session cookie are independent and never copied here.
+export function bindToolDraft(win, signal, begin) {
+  const header='X-WebOS-Tool-Draft';
+  function eligible(method, input) {
+    if (signal.aborted || method?.toUpperCase()!=='POST') return false;
+    try {
+      const url=new URL(input,win.document.baseURI);
+      return url.origin===location.origin && /^\/ai-chat\/api\/agents\/chat(?:\/Qwen)?\/?$/i.test(url.pathname);
+    } catch { return false; }
+  }
+  const xhr=win.XMLHttpRequest?.prototype;
+  if(xhr) {
+    const open=xhr.open, send=xhr.send, candidates=new WeakSet();
+    xhr.open=function(method,url,...args){
+      candidates.delete(this);
+      const result=open.call(this,method,url,...args);
+      if(eligible(method,url)) candidates.add(this);
+      return result;
+    };
+    xhr.send=function(...args){
+      const id=candidates.delete(this) && !signal.aborted && begin();
+      if(id) this.setRequestHeader(header,id);
+      return send.apply(this,args);
+    };
+    signal.addEventListener('abort',()=>{xhr.open=open;xhr.send=send;},{once:true});
+  }
+  if(win.fetch) {
+    const fetch=win.fetch;
+    win.fetch=function(input,options){
+      const id=eligible(options?.method ?? input?.method,input?.url ?? input) && begin();
+      if(id) {
+        const headers=new Headers(options?.headers ?? input?.headers);
+        headers.set(header,id);
+        options={...options,headers};
+      }
+      return fetch.call(win,input,options);
+    };
+    signal.addEventListener('abort',()=>{win.fetch=fetch;},{once:true});
+  }
+}
+
 // Bound to one saved conversation in the signed-in desktop. The session cookie
 // stays in the browser and the iframe never receives an executable command.
 export function browserToolBridge(host, ctx, current, route) {
@@ -401,7 +443,7 @@ export function browserToolBridge(host, ctx, current, route) {
   }
   async function permissions(c) {
     if (!active(c)) return null;
-    const policy = await ctx.files.request('assistant-tools',{resource:'ai-chat',thread:c.thread});
+    const policy = await ctx.files.request('assistant-tools',{resource:'ai-chat',thread:c.draft?'default':c.thread});
     if (!active(c) || typeof policy?.revision !== 'string' || !policy.revision ||
         (policy.calculator !== true && policy.applications !== true)) return null;
     return policy;
@@ -410,15 +452,17 @@ export function browserToolBridge(host, ctx, current, route) {
     stop();
     if (!current() || !ctx.valid() || host.signal.aborted) return;
     const thread = route();
-    if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(thread) ||
-        thread === '00000000-0000-0000-0000-000000000000') return;
+    const draft=thread?.startsWith('draft/');
+    const id=draft?thread.slice(6):thread;
+    if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id) ||
+        id === '00000000-0000-0000-0000-000000000000') return;
     const url = new URL('/ai-chat/webos-tools',location.origin);
     if (url.protocol === 'https:') url.protocol = 'wss:';
     else if (url.protocol === 'http:' && ['localhost','127.0.0.1','[::1]'].includes(url.hostname)) url.protocol = 'ws:';
     else return;
-    url.searchParams.set('thread',thread);
+    url.searchParams.set(draft?'draft':'thread',id);
     const controller = new AbortController();
-    const c = connection = {controller,thread,signal:controller.signal};
+    const c = connection = {controller,thread,draft,signal:controller.signal};
     try {
       const initial = await permissions(c);
       if (!active(c)) return;
@@ -541,12 +585,31 @@ export function mount(host) {
         input.focus();
         status.textContent = 'Selected '+selected.path;
       };
+      let draftKey;
       if (version === '2' && host.assistantCommands) {
-        bridge = browserToolBridge(host,ctx,current,()=>frame.contentDocument &&
-          frame.contentWindow.location.pathname.match(/^\/ai-chat\/c\/([a-f0-9-]{36})\/?$/i)?.[1]);
+        const path=()=>frame.contentDocument && frame.contentWindow.location.pathname;
+        const isNew=()=>/^\/ai-chat\/c\/new\/?$/.test(path());
+        bridge = browserToolBridge(host,ctx,current,()=>isNew()?draftKey:
+          path()?.match(/^\/ai-chat\/c\/([a-f0-9-]{36})\/?$/i)?.[1]);
+        let bound;
+        const bind=()=>{
+          const doc=frame.contentDocument;
+          if(!doc || doc===bound)return;
+          bound=doc;
+          bindToolDraft(frame.contentWindow,host.signal,()=>{
+            if (!current() || !ctx.valid() || frame.contentDocument!==doc || !isNew()) return;
+            const id=crypto.randomUUID();
+            draftKey='draft/'+id;
+            void bridge.refresh();
+            return id;
+          });
+        };
+        frame.addEventListener('load',bind,{signal:host.signal});
+        bind();
       }
       const files = version === '2' ? conversationFiles(host,frame,ctx,owner,()=>current() && ctx.valid(),status,()=>{
         bar?.clearContext?.();
+        draftKey=undefined;
         void bridge?.refresh();
       }) : null;
       if (files) toolbar.append(files.panel);
