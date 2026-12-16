@@ -963,6 +963,55 @@ describe('useAutoSave — side-by-side pending drafts', () => {
     },
   );
 
+  it.each(['draft', 'saved', 'unrelated', 'other route', 'unacknowledged', 'retired'])(
+    'keeps an in-progress file only for the same WebOS first-run composer (%s)',
+    (route) => {
+      const index = 0;
+      const saved = 'saved-after-missing';
+      window.history.replaceState({}, '', '/ai-chat/c/new');
+      (useGetFiles as jest.Mock).mockReturnValue({ data: [] });
+      (hasInFlightUpload as jest.Mock).mockReturnValue(true);
+      const { result, rerender, unmount } = renderHook(
+        ({ conversationId, isSubmitting }) => {
+          const [files, setFiles] = React.useState<Map<string, ExtendedFile>>(new Map());
+          useAutoSave({ index, conversationId, isSubmitting, files, setFiles });
+          return { files, setFiles };
+        },
+        { initialProps: { conversationId: 'new', isSubmitting: true } },
+      );
+      const launch = { conversationId: 'new' };
+      bindComposerLaunch(launch, index);
+      if (route !== 'unacknowledged') {
+        expect(adoptComposerConversation(launch, saved, index)).toBe(true);
+      }
+      const upload = {
+        file_id: 'upload',
+        file: new File(['draft'], 'draft.txt'),
+        progress: 0.35,
+        size: 5,
+      };
+      act(() => result.current.setFiles(new Map([['upload', upload]])));
+      expect(getFilesDraft(getPendingDraftId(index)).fileIds).toContain('upload');
+      if (route === 'saved') window.history.replaceState({}, '', '/ai-chat/c/' + saved);
+      if (route === 'other route') window.history.replaceState({}, '', '/ai-chat/c/unrelated');
+      if (route === 'retired') renewNewConversationDraftToken(index);
+      act(() =>
+        rerender({
+          conversationId: route === 'unrelated' ? 'another' : saved,
+          isSubmitting: false,
+        }),
+      );
+      if (route === 'draft' || route === 'saved') {
+        expect(result.current.files.get('upload')?.file).toBe(upload.file);
+        expect(getFilesDraft(saved).fileIds).toContain('upload');
+      } else {
+        expect(result.current.files.has('upload')).toBe(false);
+      }
+      unmount();
+      window.history.replaceState({}, '', '/');
+    },
+  );
+
   it('does not reattribute a pending draft to an unacknowledged destination', () => {
     window.history.replaceState({}, '', '/c/new');
     const { rerender, unmount } = renderHook(

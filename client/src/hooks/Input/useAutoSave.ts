@@ -465,8 +465,24 @@ export const useAutoSave = ({
      * conversation's record, which by then was their only copy.
      */
     const keepsWords = startsRun && (textAreaRef?.current?.value ?? '') !== '';
+    // A missing first stream can assign the saved ID and end PENDING in
+    // one render. The server file list cannot restore an unfinished upload.
+    // Only the registered launch can prove this is still the same composer.
+    const assignedFirstRun =
+      index === 0 &&
+      endsRun &&
+      currentDraft?.conversationId === Constants.NEW_CONVO &&
+      !!_conversationId &&
+      _conversationId !== Constants.NEW_CONVO &&
+      (window.location.pathname === '/ai-chat/c/new' ||
+        window.location.pathname === '/ai-chat/c/' + _conversationId)
+        ? captureComposerDraft(index, Constants.NEW_CONVO)
+        : null;
     const sameComposerPhase =
-      currentDraft?.conversationId === (_conversationId ?? Constants.NEW_CONVO) &&
+      (currentDraft?.conversationId === (_conversationId ?? Constants.NEW_CONVO) ||
+        (assignedFirstRun?.registered &&
+          assignedFirstRun() &&
+          assignedFirstRun.conversationId() === _conversationId)) &&
       (keepsWords || (filesRef.current.size > 0 && (startsRun || endsRun)));
     // A rerun changes the storage phase, not the owner of an unrelated live draft.
     if (!sameComposerPhase) {
