@@ -722,6 +722,18 @@ const ChatForm = memo(function ChatForm({
   return (
     <ComposerFrame
       onSubmit={methods.handleSubmit((data) => {
+        if (
+          !isPreparingFromUrl &&
+          window.parent !== window &&
+          location.pathname.startsWith('/ai-chat/') &&
+          /^\/(open|weather|files|calculate)(?:[ \t]+[^\r\n]+)?$/i.test(data.text.trim())
+        ) {
+          window.parent.postMessage(
+            { type: 'webos:direct-command', text: data.text },
+            location.origin,
+          );
+          return;
+        }
         if (!isPreparingFromUrl && submitComposerText(data) !== false) {
           clearSettingsError();
         }

@@ -225,6 +225,14 @@ function conversationFiles(host, frame, ctx, owner, valid, status) {
     thread = draft ? 'draft/'+draft : path;
     delete frame.contentDocument.documentElement.dataset.webosFileDraft;
     add.disabled = !thread;
+    const pending = host.w?.recordContext?.askAIChat;
+    if (draft && pending?.owner === owner && active(thread)) {
+      delete host.w.recordContext.askAIChat;
+      panel.open = true;
+      frame.contentDocument.documentElement.dataset.webosFileDraft = draft;
+      void update('share-chat-file', {path:pending.path.slice(1), expectedDigest:pending.digest},
+        'Read only. Enter a question to send.');
+    }
     if (thread && !draft) void update();
   }
   add.onclick = async () => {
@@ -245,6 +253,29 @@ function conversationFiles(host, frame, ctx, owner, valid, status) {
       const link = event.target.closest?.('a[href]');
       if (!link) return;
       const url = new URL(link.href);
+      const citation = url.origin === location.origin && url.pathname.match(/^\/ai-chat\/webos-source\/([a-f0-9]{24})$/);
+      if (citation) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        sync();
+        const key = thread;
+        try {
+          const source = await request('open-chat-source',{label:citation[1]});
+          if (!active(key)) return;
+          const dialog = document.createElement('dialog');
+          const close = document.createElement('button');
+          close.textContent = 'Close';
+          close.onclick = () => dialog.close();
+          dialog.style.cssText='max-width:min(36rem,90vw);white-space:pre-wrap;overflow-wrap:anywhere';
+          dialog.textContent = source.name+' · line '+source.line+'\n\n'+source.text+'\n\n';
+          dialog.append(close);
+          dialog.onclose = () => dialog.remove();
+          host.signal.addEventListener('abort',()=>dialog.remove(),{once:true});
+          document.body.append(dialog);
+          dialog.showModal();
+        } catch { if (active(key)) status.textContent = 'This source changed or is no longer shared.'; }
+        return;
+      }
       const match = url.origin === location.origin && url.pathname.match(/^\/ai-chat\/webos-report\/([a-f0-9-]{36})$/i);
       if (!match) return;
       event.preventDefault();
@@ -297,6 +328,18 @@ export function mount(host) {
     const version = response.headers.get('X-WebOS-WordCraft');
     watchLaunch(frame, host.signal, () => current() && ctx.valid() && element.contains(frame), connectFiles);
     element.replaceChildren(price, frame);
+    if (host.chatAssistantBar) {
+      const bar = host.chatAssistantBar(host,ctx,()=>current() && ctx.valid(),'ai-chat',()=>({
+      selection:frame.contentWindow.getSelection()?.toString(),
+      thread:frame.contentWindow.location.pathname.match(/^\/ai-chat\/c\/([a-f0-9-]{36})$/i)?.[1]
+      }));
+      element.prepend(bar);
+      window.addEventListener('message',event=>{
+        if (event.source===frame.contentWindow && event.origin===location.origin &&
+            event.data?.type==='webos:direct-command' && current() && ctx.valid())
+          void bar.runCommand(event.data.text);
+      },{signal:host.signal});
+    }
     function connectFiles() {
       if (version !== '1' && version !== '2') return;
       const toolbar = document.createElement('div');

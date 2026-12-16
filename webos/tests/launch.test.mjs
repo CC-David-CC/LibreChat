@@ -82,7 +82,7 @@ class Doc extends EventTarget {
 }
 const failure = () => new Doc({type:'text/plain',text:message});
 const healthy = () => new Doc({input:{value:'Existing draft',disabled:false,readOnly:false}});
-async function fixture(t, version='2', ok=true) {
+async function fixture(t, version='2', ok=true, ask=false) {
   const controller = new AbortController();
   const state = { session:{public:{name:'orchardqa'}},owner,valid:true,requests:[],fetches:[],picks:0 };
   const files = {async request(op,data) {
@@ -107,7 +107,7 @@ async function fixture(t, version='2', ok=true) {
     return {status:401}; // Close the simulated document stream with no save ticket.
   };
   t.after(()=>{ controller.abort(); observers.clear(); });
-  const host = {signal:controller.signal,w:{ownerSub:owner},
+  const host = {signal:controller.signal,w:{ownerSub:owner,recordContext:ask?{askAIChat:{owner,path:'/Orchard.md',digest:'a'.repeat(64)}}:null},
     session:()=>state.session, storage:{
       signedInSubject:()=>state.owner,
       accountFileContext:async()=>({valid:()=>state.valid,files}),
@@ -129,7 +129,12 @@ async function fixture(t, version='2', ok=true) {
     frame.dispatchEvent(new Event('load'));
   };
   const button=label=>root.all('button').find(b=>b.textContent===label);
-  const tools=()=>root.all('details').length;
+  const tools=()=>{
+    const panels=root.all('details');
+    const meters=panels.filter(panel=>panel.all('summary').some(s=>s.textContent.startsWith('Metered in CC')));
+    assert.equal(meters.length,root.all("iframe").length);
+    return panels.length-meters.length;
+  };
   const quiet=()=>{
     assert.equal(tools(),0);
     assert.equal(root.all('button').filter(b=>b.textContent!=='Retry').length,0);
@@ -274,8 +279,8 @@ test('touch controls retain native labels, scope the grant and preserve the draf
   const x=await fixture(t);
   const doc=healthy();
   x.load(doc);
-  assert.match(x.root.all('small')[0].textContent,/1\u00a0CC.*1\u00a0CC/);
-  assert.equal(x.root.all('summary')[0].style.lineHeight,'44px');
+  assert.equal(x.root.all('summary')[0].textContent,'Metered in CC · Token prices and receipts');
+  assert.equal(x.root.all('summary').find(s=>s.textContent==='Files in this chat').style.lineHeight,'44px');
   await x.button('Add from My Files').onclick();
   assert.equal(x.button('Read').attributes['aria-pressed'],'true');
   assert.equal(x.button('Edit').attributes['aria-pressed'],'false');
@@ -305,4 +310,18 @@ test('without a file capability, recovery cannot enable attachments',async t=>{
   x.button('Retry').onclick();
   x.load(healthy());
   x.quiet();
+});
+
+test('Files opens a read-only draft bound to the selected digest without sending',async t=>{
+  const x=await fixture(t,'2',true,true);
+  const doc=healthy();
+  x.load(doc);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(x.button('Read').attributes['aria-pressed'],'true');
+  assert.equal(x.button('Edit').attributes['aria-pressed'],'false');
+  assert.equal(doc.input.value,'Existing draft');
+  const grants=x.state.requests.filter(([op])=>op==='share-chat-file');
+  assert.equal(grants.length,1);
+  assert.equal(grants[0][1].thread,'draft/'+doc.documentElement.dataset.webosFileDraft);
+  assert.equal(grants[0][1].expectedDigest,'a'.repeat(64));
 });
