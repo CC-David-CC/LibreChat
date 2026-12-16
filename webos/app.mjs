@@ -473,11 +473,13 @@ export function browserToolBridge(host, ctx, current, route) {
         return;
       }
       const revision = initial.revision;
+      // A reconnect or a navigation gets a fresh inspection scope, even on a return to this thread.
+      const fileScopeKey = JSON.stringify([thread, revision, crypto.randomUUID()]);
       const scope = async context => {
         if (context.signal !== c.signal || !active(c)) return null;
         const policy = await permissions(c);
         if (!policy || policy.revision !== revision) return null;
-        return {key:JSON.stringify([thread,revision,context.turn]), calculator:policy.calculator===true,
+        return {key:JSON.stringify([thread,revision,context.turn]), fileScopeKey, calculator:policy.calculator===true,
           applications:policy.applications===true};
       };
       // A new dispatcher discards all old list IDs, including on A to B to A.
