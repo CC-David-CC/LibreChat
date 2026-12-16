@@ -19,6 +19,7 @@ function fixture(t) {
   const host = {signal:abort.signal,assistantCommands:scope=>Object.assign(async(action,request,c)=>{
     if (!await scope(c))return null;
     state.calls.push({action,request,signal:c.signal,navigation:c.navigationSignal,conversion:c.conversionConsent});
+    if (state.review) return state.review(action,c);
     if (state.wait) await state.wait;
     if (state.audio && action==='list') return state.audio;
     if (state.audio && action==='execute' && c.conversionConsent===1) return {status:'prepared'};
@@ -351,4 +352,130 @@ test('only a direct authenticated first save retains window focus, never an appr
       s.bridge.stop();
     }
   }
+});
+
+test('guarded editor approvals follow saved generation Stop without changing other grants', async t=>{
+  const s=fixture(t);
+  s.policy.applications=true;
+  await s.bridge.refresh();
+  const [socket]=s.sockets;
+  let epoch=10;
+  const win={document:{baseURI:'https://desktop.invalid/ai-chat/'},fetch:async()=>Response.json({
+    generationCreatedAt:epoch,status:'started',streamId:thread,conversationId:thread
+  })};
+  let settled;
+  bindToolDraft(win,s.abort.signal,()=>undefined,{
+    withdraw:s.bridge.withdraw,
+    starting(){
+      const accept=s.bridge.starting();
+      let resolve;
+      settled=new Promise(done=>{resolve=done;});
+      return data=>{accept(data);resolve();};
+    }
+  });
+  const start=async()=>{
+    await win.fetch('api/agents/chat/Qwen',{method:'POST'});
+    await settled;
+  };
+  const stop=(generationCreatedAt,conversationId=thread,url='api/agents/chat/abort')=>
+    win.fetch(url,{method:'POST',body:JSON.stringify({conversationId,generationCreatedAt})});
+  let guard,finish,valid=true;
+  s.review=async(action,ctx)=>{
+    guard=ctx.guardSignal;
+    if(!guard)return 'ordinary';
+    ctx.guardReady=()=>valid&&!guard.aborted;
+    if(action==='list')return {id:'token',documentConsent:1,commands:[{appId:'image-editor',id:'inspect-size-v1',windowId:'2'}]};
+    await new Promise(resolve=>{finish=resolve;});
+    return 'dimensions';
+  };
+  await socket.call();
+  assert.equal(socket.responses.at(-1).result,'ordinary');
+  await start();
+  await socket.call({id:'previous',reviewGeneration:epoch-1});
+  assert.equal(socket.responses.at(-1).result,'ordinary');
+  await socket.call({id:'2',reviewGeneration:epoch});
+  assert.equal(socket.responses.at(-1).result.id,'token');
+  const first=guard;
+  const pending=socket.call({id:'3',action:'execute',reviewGeneration:epoch,request:{id:'token',index:0,turn:'a'.repeat(32)}});
+  await turn();
+  await stop(epoch,'other');
+  await stop(epoch,thread,'https://other.invalid/ai-chat/api/agents/chat/abort');
+  assert.equal(first.aborted,false);
+  await stop(epoch);
+  assert.equal(first.aborted,true);
+  assert.equal(s.calls.at(-1).signal.aborted,false);
+  finish();await pending;
+  assert.equal(socket.responses.at(-1).reviewWithdrawn,true);
+  assert.equal(socket.responses.at(-1).reviewGeneration,epoch);
+  assert.equal(socket.responses.at(-1).result,null);
+  await start();
+  await socket.call({id:'same-epoch'});
+  assert.equal(socket.responses.at(-1).result,'ordinary');
+  epoch++;
+  await start();
+  await socket.call({id:'4',reviewGeneration:epoch});
+  const second=guard;
+  await stop(epoch-1);
+  assert.ok(second!==first&&!second.aborted);
+  const changed=socket.call({id:'5',action:'execute',reviewGeneration:epoch,request:{id:'token',index:0,turn:'a'.repeat(32)}});
+  await turn();valid=false;finish();await changed;
+  assert.equal(socket.responses.at(-1).result,null);
+  valid=true;
+  await socket.call({id:'6',request:{turn:'b'.repeat(32)}});
+  assert.equal(socket.responses.at(-1).result,'ordinary');
+  socket.close();
+  assert.ok(second.aborted);
+  await s.bridge.refresh();
+  await s.sockets.at(-1).call();
+  assert.equal(s.sockets.at(-1).responses.at(-1).result,'ordinary');
+  const receipt=s.bridge.starting();
+  await stop(epoch);
+  receipt({status:'started',streamId:thread,conversationId:thread,generationCreatedAt:epoch});
+  await s.sockets.at(-1).call({id:'7'});
+  assert.equal(s.sockets.at(-1).responses.at(-1).result,'ordinary');
+});
+
+test('CAD change requires an opaque inspection on the same live target and a newer authenticated generation',async t=>{
+  const s=fixture(t);
+  s.policy.applications=true;
+  await s.bridge.refresh();
+  const [socket]=s.sockets;
+  let epoch=0,serial=0,cleared=0,live=true,applied=0;
+  const rpc=async(action,index,inspection)=>{
+    const id=String(++serial);
+    const request={turn:'d'.repeat(32),...(action==='execute'?{index,id:'snapshot',args:{revision:8}}:{})};
+    await socket.call({action,id,reviewInspection:inspection,request,reviewGeneration:epoch});
+    return socket.responses.at(-1);
+  };
+  const start=async()=>{
+    s.bridge.starting()({conversationId:thread,streamId:thread,status:'started',generationCreatedAt:++epoch});
+    return rpc('list');
+  };
+  s.review=async(action,context)=>{
+    if(!context.guardSignal)return null;
+    context.guardReady=()=>!context.guardSignal.aborted;
+    if(action==='list'){
+      context.modelOffers=live?[1]:[];
+      return {id:'snapshot',documentConsent:1,commands:['inspect-model-v2','set-parameters-v2']
+        .map(id=>({id,windowId:'2',appId:'replicad'}))};
+    }
+    if(epoch%2===0){applied++;return {revision:9};}
+    context.clearModelReview=()=>cleared++;
+    return {revision:8};
+  };
+  for(const mode of ['changed','stop','wrong','approved']){
+    assert.equal((await start()).reviewSet,undefined);
+    const read=await rpc('execute',0);
+    if(mode==='stop')s.bridge.withdraw({conversationId:thread,generationCreatedAt:epoch});
+    live=mode!=='changed';
+    const list=await start();
+    if(mode==='stop'||mode==='changed')assert.equal(list.reviewSet,undefined);
+    else assert.deepEqual(list.reviewSet,{index:1,inspection:read.id});
+    const result=await rpc('execute',1,mode==='wrong'?'bad':read.id);
+    if(mode==='approved')assert.equal(result.result.revision,9);
+    else assert.equal(result.result,null);
+    assert.equal((await rpc('execute',1,read.id)).result,null);
+  }
+  assert.equal(applied,1);
+  assert.equal(cleared,3);
 });

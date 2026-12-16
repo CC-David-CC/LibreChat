@@ -386,7 +386,7 @@ function conversationFiles(host, frame, ctx, owner, valid, status, clearContext)
 
 // Correlate just the initiating new-chat POST with its originating desktop.
 // The file draft and session cookie are independent and never copied here.
-export function bindToolDraft(win, signal, begin) {
+export function bindToolDraft(win, signal, begin, reviews) {
   const header='X-WebOS-Tool-Draft';
   function eligible(method, input) {
     if (signal.aborted || method?.toUpperCase()!=='POST') return false;
@@ -414,13 +414,28 @@ export function bindToolDraft(win, signal, begin) {
   if(win.fetch) {
     const fetch=win.fetch;
     win.fetch=function(input,options){
-      const id=eligible(options?.method ?? input?.method,input?.url ?? input) && begin();
+      const method=options?.method ?? input?.method, url=input?.url ?? input;
+      const start=eligible(method,url), id=start && begin();
+      const accept=start&&!id&&reviews?.starting();
+      // LibreChat Stop is scoped to the saved conversation AND the generation.
+      // Do not cancel a later turn if a previous Stop arrives out of order.
+      if(reviews&&!start&&!signal.aborted&&method?.toUpperCase()==='POST') {
+        try {
+          const endpoint=new URL(url,win.document.baseURI);
+          if(endpoint.origin===location.origin&&endpoint.pathname==='/ai-chat/api/agents/chat/abort')
+            reviews.withdraw(JSON.parse(options?.body));
+        } catch { /* No recognized generation. */ }
+      }
       if(id) {
         const headers=new Headers(options?.headers ?? input?.headers);
         headers.set(header,id);
         options={...options,headers};
       }
-      return fetch.call(win,input,options);
+      const response=fetch.call(win,input,options);
+      if(accept)void Promise.resolve(response).then(r=>
+        r.ok&&r.headers.get('content-type')?.includes('application/json')?r.clone().json():null
+      ).then(accept).catch(()=>{});
+      return response;
     };
     signal.addEventListener('abort',()=>{win.fetch=fetch;},{once:true});
   }
@@ -432,6 +447,40 @@ export function browserToolBridge(host, ctx, current, route, notice=()=>{}) {
   let connection, timer, backoff = 1000;
   const active = c => c === connection && !c.signal.aborted && current() &&
     ctx.valid() && route() === c.thread;
+  // Only this socket's observed, saved generation may receive guarded
+  // commands. The provider turn is opaque and never reused for a later list.
+  function forgetModel(c) {
+    const receipt=c?.model;
+    if(!receipt)return;
+    c.model=undefined;
+    clearTimeout(receipt.timer);
+    receipt.clear();
+  }
+  function starting() {
+    const c=connection;
+    if(!c||c.draft||!active(c)||c.socket?.readyState!==1||!AbortSignal.any||!AbortSignal.timeout)return;
+    c.review?.controller.abort();
+    const run=c.review={controller:new AbortController()};
+    run.signal=AbortSignal.any([run.controller.signal,c.signal,AbortSignal.timeout(90000)]);
+    return receipt=>{
+      if(c.review!==run||!active(c)||run.signal.aborted||receipt?.status!=='started'||
+         receipt.conversationId!==c.thread||receipt.streamId!==c.thread||
+         !Number.isSafeInteger(receipt.generationCreatedAt)||receipt.generationCreatedAt<=0)return;
+      if(receipt.generationCreatedAt<=(c.lastReviewEpoch??0))return;
+      c.lastReviewEpoch=run.epoch=receipt.generationCreatedAt;
+      if(run.stopped?.has(run.epoch)){forgetModel(c);run.controller.abort();}
+    };
+  }
+  function withdraw({conversationId,generationCreatedAt}={}) {
+    const c=connection,run=c?.review;
+    if(!run||!active(c)||conversationId!==c.thread||!Number.isSafeInteger(generationCreatedAt))return;
+    if(run.epoch===generationCreatedAt){run.withdrawn=true;forgetModel(c);run.controller.abort();}
+    else if(!run.epoch){
+      run.stopped??=new Set();
+      if(run.stopped.size>=16)run.controller.abort();
+      else run.stopped.add(generationCreatedAt);
+    }
+  }
   // A return control can focus an existing window only. No socket, command
   // signal, listing or permission is reused across the first save.
   function retainReturn(c) {
@@ -452,6 +501,7 @@ export function browserToolBridge(host, ctx, current, route, notice=()=>{}) {
     clearTimeout(timer);
     const old = connection;
     connection = undefined;
+    forgetModel(old);
     old?.navigation?.abort();
     clearTimeout(old?.returnExpiry);
     if (old) old.returnMatch = undefined;
@@ -572,6 +622,14 @@ export function browserToolBridge(host, ctx, current, route, notice=()=>{}) {
         if (data?.type === 'listing-claim') return acceptClaim?.(data);
         const id = data?.id;
         if (typeof id !== 'string' || !id || id.length > 128) return;
+        if(data.type==='cancel-review'){
+          if(data.thread===thread&&data.revision===revision&&c.review?.pending===id&&
+             c.review.epoch===data.reviewGeneration){
+            forgetModel(c);
+            c.review.controller.abort();
+          }
+          return;
+        }
         if (data.type === 'cancel-blank' || data.type === 'cancel-convert') {
           if (data.thread === thread && data.revision === revision)
             (data.type === 'cancel-blank' ? pendingBlanks : pendingConversions).get(id)?.abort();
@@ -582,6 +640,15 @@ export function browserToolBridge(host, ctx, current, route, notice=()=>{}) {
         seen.add(id);
         let result = null, withdrawn = false;
         const context={signal:c.signal,thread,draft,turn:data.request?.turn};
+        const run=c.review;
+        // Reserve before a potentially slow policy read. A cancellation
+        // arriving during that read must prevent the dialog from opening.
+        const guarded=data.action==='execute'&&run?.epoch&&run.epoch===data.reviewGeneration&&
+          data.thread===thread&&data.revision===revision&&run.turn===context.turn&&
+          run.snapshot===data.request?.id&&Number.isSafeInteger(data.request?.index)&&
+          run.commands?.[data.request.index];
+        if(guarded&&!run.pending&&!run.used)run.pending=id;
+        let reviewed;
         const blank = ['document-editor','spreadsheet'].includes(data.request?.explicitBlank);
         const canConvert = !draft && !blank && typeof AbortSignal.any === 'function';
         const offer = data.action === 'execute' && conversions.get(data.request?.id);
@@ -633,6 +700,29 @@ export function browserToolBridge(host, ctx, current, route, notice=()=>{}) {
             }
             if (draft && data.action==='execute' && data.listingProof===true && /^[a-f0-9]{32}$/.test(id))
               context.listingTicket=Object.freeze({});
+            if(!blank&&!conversion&&run?.epoch&&run.epoch===data.reviewGeneration&&
+               !run.signal.aborted&&c.review===run) {
+              if(data.action==='list'&&!run.turn) {
+                run.turn=context.turn;
+                context.guardSignal=run.signal;
+              } else if(guarded&&run.pending===id&&!run.used){
+                reviewed=run.commands?.[data.request.index];
+                if(reviewed){
+                  run.used=true;
+                  if(reviewed.id==='set-parameters-v2'){
+                    if(!c.model||data.reviewInspection!==c.model.id||c.model.window!==reviewed.windowId||
+                       performance.now()>=c.model.until||c.model.revision!==data.request.args?.revision){
+                      forgetModel(c);
+                      throw Error('Inspect the model again.');
+                    }
+                    clearTimeout(c.model.timer);
+                    c.model=undefined; // Desktop consumes the inspection before its approval.
+                  }else if(reviewed.id==='inspect-model-v2')forgetModel(c);
+                  run.until=performance.now()+28000;
+                  context.guardSignal=run.signal;
+                }
+              }
+            }
             const reply = await commands(data.action,data.request,context);
             if (await scope(context)) {
               if (data.action === 'list' && Array.isArray(reply?.commands) &&
@@ -661,9 +751,40 @@ export function browserToolBridge(host, ctx, current, route, notice=()=>{}) {
           pendingBlanks.delete(id);
           scopedSignals.delete(context.signal);
         }
-        if (!active(c) || withdrawn || socket.readyState !== 1) return;
+        if(run?.pending===id)run.pending=undefined;
+        if (!active(c) || withdrawn || socket.readyState !== 1) {
+          context.clearModelReview?.();
+          return;
+        }
         backoff = 1000;
+        try { if(context.guardReady&&!context.guardReady())result=null; }
+        catch { result=null; }
+        if(guarded&&(!context.guardSignal||context.guardSignal.aborted||!context.guardReady))result=null;
+        if(!result)context.clearModelReview?.();
         const reply = {id,result};
+        // The socket can beat the authenticated Stop POST back to the gateway.
+        if(guarded&&run.withdrawn)Object.assign(reply,{result:null,reviewGeneration:run.epoch,reviewWithdrawn:true});
+        if(context.guardSignal&&context.guardReady&&result&&c.review===run&&!run.signal.aborted){
+          reply.reviewGeneration=run.epoch;
+          if(data.action==='list'&&Array.isArray(result.commands)&&result.documentConsent===1){
+            run.snapshot=result.id;
+            run.commands=result.commands.map(cmd=>
+              (cmd.appId==='image-editor'&&cmd.id==='inspect-size-v1')||
+              (cmd.appId==='replicad'&&['inspect-model-v2','set-parameters-v2'].includes(cmd.id))?
+              {id:cmd.id,windowId:cmd.windowId}:null);
+            if(c.model&&performance.now()<c.model.until&&Array.isArray(context.modelOffers)){
+              const index=run.commands.findIndex((cmd,i)=>cmd?.id==='set-parameters-v2'&&
+                cmd.windowId===c.model.window&&context.modelOffers.includes(i));
+              if(index>=0)reply.reviewSet={index,inspection:c.model.id};
+              else forgetModel(c);
+            }
+          }else if(reviewed?.id==='inspect-model-v2'&&typeof context.clearModelReview==='function'&&
+                   Number.isSafeInteger(result.revision)&&performance.now()<run.until){
+            const model=c.model={id,revision:result.revision,window:reviewed.windowId,
+              clear:context.clearModelReview,until:run.until};
+            model.timer=setTimeout(()=>{if(c.model===model)forgetModel(c);},run.until-performance.now());
+          }
+        }
         if (blank && data.action === 'list' && typeof AbortSignal.any === 'function') reply.blankCancel=1;
         socket.send(JSON.stringify(reply));
         if (draft && blank && data.action === 'execute' && !c.ambiguousReturn && active(c) &&
@@ -685,7 +806,7 @@ export function browserToolBridge(host, ctx, current, route, notice=()=>{}) {
   }
   host.signal.addEventListener('abort',stop,{once:true});
   window.addEventListener('webos:assistant-tools-changed',refresh,{signal:host.signal});
-  return {refresh,stop};
+  return {refresh,stop,starting,withdraw};
 }
 
 export function mount(host) {
@@ -778,6 +899,9 @@ export function mount(host) {
             draftKey='draft/'+id;
             void bridge.refresh();
             return id;
+          },{
+            starting:()=>frame.contentDocument===doc&&bridge.starting(),
+            withdraw:receipt=>{if(frame.contentDocument===doc)bridge.withdraw(receipt);}
           });
         };
         frame.addEventListener('load',bind,{signal:host.signal});
