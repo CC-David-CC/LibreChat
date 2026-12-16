@@ -27,6 +27,19 @@ import type { EventHandlerParams } from '@librechat/chat/react';
 import { clearComposerDrafts, resolveRunEndTarget } from '~/utils';
 import { activeRunFamily } from './atoms';
 
+type NavigationEvents = EventTarget & { currentEntry?: object | null };
+
+function routeEvents(): NavigationEvents | undefined {
+  const nav = (window as Window & { navigation?: NavigationEvents }).navigation;
+  if (
+    nav &&
+    'oncurrententrychange' in nav &&
+    typeof nav.addEventListener === 'function' &&
+    typeof nav.removeEventListener === 'function'
+  )
+    return nav;
+}
+
 const replaceNewConversationUrl = (conversationId: string) => {
   if (window.location.pathname !== `/c/${Constants.NEW_CONVO}`) {
     return;
@@ -102,11 +115,16 @@ export default function useResumablePane({
 
   const { auth, getPaneConversations } = useChatSettings();
   const { showToast } = useToastContext();
-  const draft = useRef<{ id: string; submission: TSubmission } | null>(null);
+  const draft = useRef<{
+    id: string;
+    submission: TSubmission;
+    href: string;
+    entry?: object | null;
+  } | null>(null);
   const owner = auth.user?.id;
   const embedded = runIndex === 0 && !isAddedRequest && auth.user?.provider === 'webos';
   const session = useMemo(
-    () => ({ active: false }),
+    () => ({ active: false, navigation: undefined as NavigationEvents | undefined }),
     [owner, auth.token, auth.user?.tenantId, auth.isAuthenticated],
   );
   useLayoutEffect(() => {
@@ -115,7 +133,8 @@ export default function useResumablePane({
     const retire = () => {
       draft.current = null;
     };
-    const nav = (window as Window & { navigation?: EventTarget }).navigation;
+    const nav = routeEvents();
+    session.navigation = nav;
     const frame = window.frameElement;
     const resize =
       frame && typeof ResizeObserver === 'function'
@@ -130,6 +149,7 @@ export default function useResumablePane({
     document.addEventListener('visibilitychange', retire);
     return () => {
       session.active = false;
+      session.navigation = undefined;
       resize?.disconnect();
       retire();
       nav?.removeEventListener('currententrychange', retire);
@@ -148,7 +168,12 @@ export default function useResumablePane({
         if (window.location.pathname !== newPath) return replaceNewConversationUrl(id);
         const submission = current();
         if (session.active && submission?.clientRequestId) {
-          draft.current = { id, submission };
+          draft.current = {
+            id,
+            submission,
+            href: window.location.href,
+            entry: session.navigation?.currentEntry,
+          };
         }
       },
       recoverFirstUrl(submission: TSubmission, verified: boolean) {
@@ -181,18 +206,29 @@ export default function useResumablePane({
           owner + ':' + submission.clientRequestId,
           'd7f2518c-94b8-4fe8-97ad-2d4bdb2c9f43',
         );
-        if (!verified || id !== expected) {
-          showToast({
-            status: 'warning',
-            message: 'Open the saved conversation from Chats to reconnect its tools.',
-          });
-          return;
+        // popstate misses history.replaceState, including a round trip to
+        // another chat. An unchanged address alone cannot prove ownership.
+        if (
+          verified &&
+          id === expected &&
+          pending.entry &&
+          pending.href === window.location.href &&
+          session.navigation === routeEvents() &&
+          pending.entry === session.navigation?.currentEntry
+        ) {
+          try {
+            const url = new URL(pending.href);
+            url.pathname = '/ai-chat/c/' + id;
+            window.history.replaceState(window.history.state, '', url);
+            return;
+          } catch {
+            // A denied history write must not interrupt terminal cleanup.
+          }
         }
-        // Preserve the existing history entry, focus and composer. The desktop
-        // observes the Navigation API change and establishes a fresh socket.
-        const url = new URL(window.location.href);
-        url.pathname = '/ai-chat/c/' + id;
-        window.history.replaceState(window.history.state, '', url);
+        showToast({
+          status: 'warning',
+          message: 'Open the saved conversation from Chats to reconnect its tools.',
+        });
       },
     };
   }, [

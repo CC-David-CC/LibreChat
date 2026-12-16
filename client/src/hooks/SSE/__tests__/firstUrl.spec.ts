@@ -19,6 +19,21 @@ jest.mock('~/Providers/ChatSettingsContext', () => ({ useChatSettings: () => moc
 jest.mock('@librechat/client', () => ({ useToastContext: () => ({ showToast: mockWarning }) }));
 jest.mock('~/utils', () => ({ clearComposerDrafts: jest.fn(), resolveRunEndTarget: jest.fn() }));
 
+function mockNavigation(value: unknown) {
+  Object.defineProperty(window, 'navigation', { configurable: true, value });
+}
+
+beforeEach(() => {
+  mockWarning.mockClear();
+  mockNavigation(
+    Object.assign(new EventTarget(), { oncurrententrychange: null, currentEntry: {} }),
+  );
+});
+afterEach(() => {
+  jest.restoreAllMocks();
+  Reflect.deleteProperty(window, 'navigation');
+});
+
 const draft = '/ai-chat/c/new';
 const id = v5('user:request', 'd7f2518c-94b8-4fe8-97ad-2d4bdb2c9f43');
 
@@ -115,4 +130,40 @@ it('offers manual recovery without guessing at an uncertain record or different 
   begin(0, 'different').finish();
   expect(location.pathname).toBe(draft);
   expect(mockWarning).toHaveBeenCalledTimes(2);
+});
+
+it.each(['missing', 'partial', 'query', 'hash', 'away-back', 'replaced navigation', 'fault'])(
+  'leaves recovery manual once when route observation is uncertain (%s)',
+  (mode) => {
+    if (mode === 'partial') mockNavigation(new EventTarget());
+    else if (mode !== 'replaced navigation' && mode !== 'fault') mockNavigation(undefined);
+    const { finish } = begin();
+    if (mode === 'query') history.replaceState({}, '', draft + '?project=other');
+    if (mode === 'hash') history.replaceState({}, '', draft + '?keep=true#changed');
+    if (mode === 'away-back') {
+      const initial = location.href;
+      history.replaceState({}, '', '/ai-chat/c/another');
+      history.replaceState({}, '', initial);
+    }
+    if (mode === 'replaced navigation') mockNavigation(undefined);
+    const before = location.href;
+    if (mode === 'fault')
+      jest.spyOn(history, 'replaceState').mockImplementation(() => {
+        throw new DOMException('denied', 'SecurityError');
+      });
+    expect(() => finish()).not.toThrow();
+    finish();
+    expect(location.href).toBe(before);
+    expect(mockWarning).toHaveBeenCalledTimes(1);
+  },
+);
+
+it('retires a pending draft on any intervening Navigation API event', () => {
+  const nav = Object.assign(new EventTarget(), { oncurrententrychange: null, currentEntry: {} });
+  mockNavigation(nav);
+  const { finish } = begin();
+  nav.dispatchEvent(new Event('currententrychange'));
+  finish();
+  expect(location.pathname).toBe(draft);
+  expect(mockWarning).not.toHaveBeenCalled();
 });
