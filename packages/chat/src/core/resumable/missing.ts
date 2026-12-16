@@ -1,5 +1,5 @@
 import { Constants } from 'librechat-data-provider';
-import type { TMessage } from 'librechat-data-provider';
+import type { TMessage, TSubmission } from 'librechat-data-provider';
 import type { StreamStatusResponse } from './host';
 import type { TerminalContext } from './terminal';
 import {
@@ -12,6 +12,74 @@ import {
 import { GENERATION_PROTOCOL_VERSION, supportsGenerationProtocolV2 } from '../protocol';
 import { isInitialNewConversation } from './messages';
 import { getRecoverySteerId } from './start';
+
+// A host may defer first-chat URL adoption until the first terminal
+// response. Its route and account guards remain local to that host.
+type RecoveryPane = TerminalContext['host']['pane'] & {
+  recoverFirstUrl?: (submission: TSubmission, verified: boolean) => void;
+};
+
+function persistedFirstReply(
+  { sub, host }: TerminalContext,
+  status: StreamStatusResponse | undefined,
+  messages: TMessage[] | undefined,
+): boolean {
+  const { submission, streamId, generationCreatedAt: epoch } = sub;
+  const terminal = status?.terminalOutcome;
+  if (
+    status?.active !== false ||
+    status.isTemporary ||
+    (status.status != null && status.status !== 'complete') ||
+    status.pendingAction != null ||
+    status.resumeState?.pendingAction != null ||
+    (status.streamId != null && status.streamId !== streamId) ||
+    (status.createdAt != null && status.createdAt !== epoch) ||
+    epoch == null ||
+    host.queue.isStopped(streamId, epoch) ||
+    host.queue.isStopped(Constants.NEW_CONVO, epoch) ||
+    submission.isTemporary ||
+    submission.isEdited ||
+    submission.isRegenerate ||
+    submission.isContinued ||
+    submission.compact ||
+    messages?.length !== 2 ||
+    messages.some(
+      (m) =>
+        m.conversationId !== streamId ||
+        !m.messageId ||
+        m.error ||
+        m.unfinished ||
+        m.isTemporary ||
+        m.expiredAt,
+    )
+  )
+    return false;
+
+  const user = messages.find((m) => m.isCreatedByUser === true);
+  const reply = messages.find((m) => m.isCreatedByUser === false);
+  // Custom endpoints allocate the stored user id server-side. The pane
+  // independently verifies the user + clientRequestId derived stream id.
+  return (
+    user != null &&
+    reply != null &&
+    user.parentMessageId === Constants.NO_PARENT &&
+    user.text === submission.userMessage.text &&
+    reply.parentMessageId === user.messageId &&
+    reply.messageId !== user.messageId &&
+    !reply.isUserSubmitted &&
+    Date.parse(reply.updatedAt ?? reply.createdAt ?? '') >= epoch &&
+    (!!reply.text?.trim() ||
+      !!reply.content?.some(
+        (part) => part?.type === 'text' && typeof part.text === 'string' && part.text.trim(),
+      )) &&
+    terminal?.status === 'complete' &&
+    terminal.createdAt === epoch &&
+    terminal.responseMessageId === reply.messageId &&
+    terminal.userMessageId === user.messageId &&
+    terminal.clientRequestId != null &&
+    terminal.clientRequestId === submission.clientRequestId
+  );
+}
 
 /**
  * A 404 from the stream route: the job completed and was cleaned up, and its messages are
@@ -33,13 +101,19 @@ export async function recoverMissingStream(ctx: TerminalContext): Promise<void> 
   /** Terminal: drop any in-flight live estimate so the gauge doesn't
    *  keep counting stale streamed output after the stream ends */
   host.events.resetLive(sub.liveSubmission());
-  host.pane.clearComposerDrafts(convoId, {
-    includeNewChatDraft:
-      !convoId ||
-      convoId === Constants.NEW_CONVO ||
-      run.optimisticStreamIds.has(currentStreamId) ||
-      isInitialNewConversation(sub.submission),
-  });
+  const recoverUrl =
+    sub.startedAsNewConversation && convoId === currentStreamId
+      ? (host.pane as RecoveryPane).recoverFirstUrl
+      : undefined;
+  // Preserve unsent follow-up text and attachments while recovering.
+  if (!recoverUrl)
+    host.pane.clearComposerDrafts(convoId, {
+      includeNewChatDraft:
+        !convoId ||
+        convoId === Constants.NEW_CONVO ||
+        run.optimisticStreamIds.has(currentStreamId) ||
+        isInitialNewConversation(sub.submission),
+    });
   host.events.clearStepMaps();
   if (convoId) host.cache.removeStreamStatus(convoId);
   const recoveryConvoId = convoId ?? currentStreamId;
@@ -172,6 +246,23 @@ export async function recoverMissingStream(ctx: TerminalContext): Promise<void> 
   }
   if (persistedMessages) {
     host.messages.set(persistedMessages);
+  }
+  if (recoverUrl && sub.isCurrent() && !sub.retired) {
+    let verified = false;
+    if (persistedFirstReply(ctx, status, persistedMessages)) {
+      try {
+        const saved = await host.cache.fetchConversation(currentStreamId);
+        verified =
+          saved?.conversationId === currentStreamId &&
+          !saved.isTemporary &&
+          !saved.expiredAt &&
+          (saved.chatProjectId ?? null) === (sub.submission.conversation.chatProjectId ?? null);
+      } catch {
+        // A missing or inaccessible record cannot grant a new route.
+      }
+    }
+    if (!sub.isCurrent() || sub.retired) return;
+    recoverUrl(sub.submission, verified && persistedFirstReply(ctx, status, persistedMessages));
   }
   sub.retired = true;
   host.pane.setIsSubmitting(false);

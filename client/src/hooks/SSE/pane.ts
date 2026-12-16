@@ -1,5 +1,8 @@
-import { useMemo, useCallback } from 'react';
-import { v4 } from 'uuid';
+import { useMemo, useCallback, useLayoutEffect, useRef } from 'react';
+import { v4, v5 } from 'uuid';
+import { useToastContext } from '@librechat/client';
+import type { TSubmission } from 'librechat-data-provider';
+import { useChatSettings } from '~/Providers/ChatSettingsContext';
 import { useStore, useSetAtom } from 'jotai';
 import { Constants } from 'librechat-data-provider';
 import { isStoppedRun, resolveDetachedRunEnd, clearMatchingDrainAfterAbort } from '@librechat/chat';
@@ -97,6 +100,114 @@ export default function useResumablePane({
     [setDrainAfterAbort],
   );
 
+  const { auth, getPaneConversations } = useChatSettings();
+  const { showToast } = useToastContext();
+  const draft = useRef<{ id: string; submission: TSubmission } | null>(null);
+  const owner = auth.user?.id;
+  const embedded = runIndex === 0 && !isAddedRequest && auth.user?.provider === 'webos';
+  const session = useMemo(
+    () => ({ active: false }),
+    [owner, auth.token, auth.user?.tenantId, auth.isAuthenticated],
+  );
+  useLayoutEffect(() => {
+    if (!embedded) return;
+    session.active = true;
+    const retire = () => {
+      draft.current = null;
+    };
+    const nav = (window as Window & { navigation?: EventTarget }).navigation;
+    const frame = window.frameElement;
+    const resize =
+      frame && typeof ResizeObserver === 'function'
+        ? new ResizeObserver(() => {
+            if (!frame.getClientRects().length) retire();
+          })
+        : undefined;
+    if (frame) resize?.observe(frame);
+    nav?.addEventListener('currententrychange', retire);
+    window.addEventListener('popstate', retire);
+    window.addEventListener('pagehide', retire);
+    document.addEventListener('visibilitychange', retire);
+    return () => {
+      session.active = false;
+      resize?.disconnect();
+      retire();
+      nav?.removeEventListener('currententrychange', retire);
+      window.removeEventListener('popstate', retire);
+      window.removeEventListener('pagehide', retire);
+      document.removeEventListener('visibilitychange', retire);
+    };
+  }, [embedded, session]);
+
+  const webosFirst = useMemo(() => {
+    if (!embedded || !owner || !auth.isAuthenticated || !auth.token) return {};
+    const newPath = '/ai-chat/c/new';
+    const current = () => jotaiStore.get(submissionByIndex(runIndex));
+    return {
+      replaceNewConversationUrl(id: string) {
+        if (window.location.pathname !== newPath) return replaceNewConversationUrl(id);
+        const submission = current();
+        if (session.active && submission?.clientRequestId) {
+          draft.current = { id, submission };
+        }
+      },
+      recoverFirstUrl(submission: TSubmission, verified: boolean) {
+        const pending = draft.current;
+        const id = submission.conversation.conversationId;
+        if (
+          !session.active ||
+          !pending ||
+          pending.id !== id ||
+          !id ||
+          current() !== pending.submission ||
+          run.submission !== submission ||
+          !submission.clientRequestId ||
+          submission.clientRequestId !== pending.submission.clientRequestId ||
+          submission.userMessage.messageId !== pending.submission.userMessage.messageId ||
+          window.location.pathname !== newPath ||
+          document.visibilityState !== 'visible' ||
+          (window.frameElement && !window.frameElement.getClientRects().length)
+        )
+          return;
+        draft.current = null;
+        const primary = getPaneConversations().find((p) => String(p.index) === '0');
+        if (
+          !primary ||
+          (primary.conversationId !== Constants.NEW_CONVO && primary.conversationId !== id)
+        )
+          return;
+        // Same derivation as ResumableAgentController for authenticated new chats.
+        const expected = v5(
+          owner + ':' + submission.clientRequestId,
+          'd7f2518c-94b8-4fe8-97ad-2d4bdb2c9f43',
+        );
+        if (!verified || id !== expected) {
+          showToast({
+            status: 'warning',
+            message: 'Open the saved conversation from Chats to reconnect its tools.',
+          });
+          return;
+        }
+        // Preserve the existing history entry, focus and composer. The desktop
+        // observes the Navigation API change and establishes a fresh socket.
+        const url = new URL(window.location.href);
+        url.pathname = '/ai-chat/c/' + id;
+        window.history.replaceState(window.history.state, '', url);
+      },
+    };
+  }, [
+    auth.isAuthenticated,
+    auth.token,
+    embedded,
+    getPaneConversations,
+    jotaiStore,
+    owner,
+    run,
+    runIndex,
+    session,
+    showToast,
+  ]);
+
   const pane = useMemo<ResumablePane>(
     () => ({
       setIsSubmitting,
@@ -116,6 +227,7 @@ export default function useResumablePane({
         ? () => newConversation({ template: { conversationId: String(Constants.NEW_CONVO) } })
         : undefined,
       replaceNewConversationUrl,
+      ...webosFirst,
       renewActiveRun: () => setActiveRunId(v4()),
       runEndTarget: resolveRunEndTarget,
       clearDrainAfterAbort,
@@ -135,6 +247,7 @@ export default function useResumablePane({
       },
     }),
     [
+      webosFirst,
       jotaiStore,
       runIndex,
       isAddedRequest,
