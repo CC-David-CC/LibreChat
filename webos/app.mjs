@@ -93,7 +93,7 @@ function watchLaunch(frame, signal, valid, connect) {
       frame.before(notice);
       return;
     }
-    if (doc.contentType !== 'text/html') return;
+    if (doc.contentType !== 'text/html' || !doc.documentElement) return;
     function checkComposer() {
       if (!valid() || frame.contentDocument !== doc) return;
       const input = doc.querySelector('[data-testid="text-input"]');
@@ -147,7 +147,8 @@ function conversationFiles(host, frame, ctx, owner, valid, status, clearContext)
     return frame.contentWindow?.location.pathname.match(/^\/ai-chat\/c\/(new|[a-f0-9-]{36})\/?$/i)?.[1];
   }
   function active(key) {
-    return !!key && valid() && attached === frame.contentDocument && key === thread && route() === displayedPath;
+    return !!key && valid() && !!attached?.documentElement && attached === frame.contentDocument &&
+      key === thread && route() === displayedPath;
   }
   function show(files) {
     const shown = scope;
@@ -245,7 +246,7 @@ function conversationFiles(host, frame, ctx, owner, valid, status, clearContext)
     }
   }
   function sync() {
-    const available = valid() && !!attached && attached === frame.contentDocument;
+    const available = valid() && !!attached?.documentElement && attached === frame.contentDocument;
     const path = available ? route() : undefined;
     if (path === displayedPath && panel.hidden === !available) return;
     // A same-document save is only an opportunity to ask the broker. Reload,
@@ -260,7 +261,8 @@ function conversationFiles(host, frame, ctx, owner, valid, status, clearContext)
     summary.textContent = 'Files in this chat';
     draft = path === 'new' ? crypto.randomUUID() : undefined;
     thread = draft ? 'draft/'+draft : path;
-    delete frame.contentDocument?.documentElement.dataset.webosFileDraft;
+    // A reload can expose a provisional Document before it has an HTML root.
+    delete frame.contentDocument?.documentElement?.dataset.webosFileDraft;
     add.disabled = !thread;
     const pending = host.w?.recordContext?.askAIChat;
     if (draft && pending?.owner === owner && active(thread)) {

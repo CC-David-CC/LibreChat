@@ -431,6 +431,29 @@ test('refresh cannot hide a pending draft grant and invalidation clears its mark
   assert.equal(panel.hidden,true);
 });
 
+test('a provisional iframe without a root retires pending file grants until the next composer',async t=>{
+  const x=await fixture(t);
+  const original=healthy();
+  x.load(original);
+  const panel=x.root.all('details').find(d=>d.textContent.includes('Add from My Files'));
+  let resolve;
+  x.files.request=()=>new Promise(done=>{resolve=done;});
+  const pending=x.button('Add from My Files').onclick();
+  await settle();
+  x.frame.contentDocument={documentElement:null};
+  x.frame.contentWindow.navigation.dispatchEvent(new Event('currententrychange'));
+  resolve({files:[{fileId:'orchard',path:'Orchard.md',mode:'read'}]});
+  await pending;
+  assert.equal(panel.hidden,true);
+  assert.ok(!panel.textContent.includes('Orchard.md'));
+  assert.equal(original.documentElement.dataset.webosFileDraft,undefined);
+  const fresh=healthy();
+  x.load(fresh);
+  assert.equal(panel.hidden,false);
+  assert.equal(fresh.documentElement.dataset.webosFileDraft,undefined);
+  assert.ok(!panel.textContent.includes('Orchard.md'));
+});
+
 test('a failed pause restores controls, and late pause errors and reports stay scoped',async t=>{
   const x=await fixture(t);
   const doc=healthy();
