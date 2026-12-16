@@ -39,7 +39,10 @@ function MultiMessage({
 
   const setSiblingIdxRev = useCallback(
     (value: number) => {
-      setSiblingIdx((messagesTree?.length ?? 0) - value - 1);
+      const resume = () => setSiblingIdx((messagesTree?.length ?? 0) - value - 1);
+      if (typeof document === 'undefined' || document.dispatchEvent(
+        new CustomEvent('webos:change-branch', { cancelable: true, detail: { resume } }),
+      )) resume();
     },
     [messagesTree?.length, setSiblingIdx],
   );

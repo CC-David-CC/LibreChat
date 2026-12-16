@@ -82,7 +82,7 @@ class Doc extends EventTarget {
 }
 const failure = () => new Doc({type:'text/plain',text:message});
 const healthy = () => new Doc({input:{value:'Existing draft',disabled:false,readOnly:false}});
-async function fixture(t, version='2', ok=true, ask=false) {
+async function fixture(t, version='2', ok=true, ask=false, withBar=false) {
   const controller = new AbortController();
   const state = { session:{public:{name:'orchardqa'}},owner,valid:true,requests:[],fetches:[],picks:0 };
   const files = {async request(op,data) {
@@ -113,6 +113,14 @@ async function fixture(t, version='2', ok=true, ask=false) {
       accountFileContext:async()=>({valid:()=>state.valid,files}),
       pickAccountFile:async()=>{ state.picks++; return '/Orchard.md'; }
     }};
+  if (withBar) {
+    globalThis.window = new EventTarget();
+    t.after(()=>{delete globalThis.window;});
+    state.cleared = 0;
+    host.chatAssistantBar = () => Object.assign(new Element('div'),{
+      clearContext:()=>state.cleared++
+    });
+  }
   const view = mount(host);
   if(!ok){
     await assert.rejects(view.ready,/could not open this WebOS session/);
@@ -125,7 +133,7 @@ async function fixture(t, version='2', ok=true, ask=false) {
   assert.deepEqual(frame.loads,[path]);
   const load=doc=>{
     frame.contentDocument=doc;
-    frame.contentWindow=doc?{location:new URL(doc.URL)}:null;
+    frame.contentWindow=doc?{location:new URL(doc.URL), navigation:new EventTarget()}:null;
     frame.dispatchEvent(new Event('load'));
   };
   const button=label=>root.all('button').find(b=>b.textContent===label);
@@ -142,7 +150,7 @@ async function fixture(t, version='2', ok=true, ask=false) {
     assert.deepEqual(state.fetches,['/ai-chat/webos-session']);
     assert.equal(state.picks,0);
   };
-  return {frame,root,load,button,tools,state,controller,view,quiet};
+  return {frame,root,load,button,tools,state,controller,view,quiet,files,host};
 }
 
 test('initial exact gateway failure waits for an explicit retry and never resends the launch',async t=>{
@@ -324,4 +332,145 @@ test('Files opens a read-only draft bound to the selected digest without sending
   assert.equal(grants.length,1);
   assert.equal(grants[0][1].thread,'draft/'+doc.documentElement.dataset.webosFileDraft);
   assert.equal(grants[0][1].expectedDigest,'a'.repeat(64));
+});
+
+const settle = () => new Promise(resolve=>setImmediate(resolve));
+const threadA = 'aaaaaaaa-1111-4222-8333-123456789abc';
+const threadB = 'bbbbbbbb-1111-4222-8333-123456789abc';
+function navigate(x,id) {
+  const child = x.frame.contentWindow;
+  child.location.pathname = '/ai-chat/c/'+id;
+  child.navigation.dispatchEvent(new Event('currententrychange'));
+}
+
+test('navigation clears Assistant and open citations, and rejects late results even on return', async t=>{
+  const x = await fixture(t,'2',true,false,true);
+  const doc = healthy();
+  x.load(doc);
+  navigate(x,threadA);
+  Element.prototype.showModal = function() { this.open=true; };
+  t.after(()=>{delete Element.prototype.showModal;});
+  const link = {href:base+'/ai-chat/webos-source/'+'a'.repeat(24),isConnected:true};
+  doc.closest = ()=>link;
+  const click = ()=>doc.dispatchEvent(new Event('click',{cancelable:true}));
+  const source = {name:'Orchard',line:1,text:'Private excerpt'};
+  const request = x.files.request;
+  let pending;
+  x.files.request = (op,data)=>op==='open-chat-source' ? pending || source : request(op,data);
+  click();
+  await settle();
+  assert.match(document.body.textContent,/Private excerpt/);
+  const count=x.state.cleared;
+  navigate(x,threadB);
+  assert.equal(x.state.cleared,count+1);
+  assert.equal(document.body.textContent,'');
+  navigate(x,threadA);
+  let resolve;
+  pending = new Promise(done=>{resolve=done;});
+  click();
+  navigate(x,threadB);
+  navigate(x,threadA);
+  resolve(source);
+  await settle();
+  assert.equal(document.body.textContent,'');
+});
+
+test('branch navigation requires paused grants and rejects the previous picker',async t=>{
+  const x = await fixture(t,'2',true,false,true);
+  const doc = healthy();
+  x.load(doc);
+  navigate(x,threadA);
+  let picked, paused, resumed=0;
+  x.host.storage.pickAccountFile = ()=>new Promise(done=>{picked=done;});
+  const picking = x.button('Add from My Files').onclick();
+  const request = x.files.request;
+  x.files.request = (op,data)=>op==='pause-chat-files' ? new Promise(done=>{paused=done;}) : request(op,data);
+  const branch=()=>doc.dispatchEvent(new CustomEvent('webos:change-branch',{
+    cancelable:true,detail:{resume:()=>resumed++}
+  }));
+  assert.equal(branch(),false);
+  assert.equal(resumed,0);
+  const file={fileId:'orchard',path:'Orchard.md',mode:'edit'};
+  paused({files:[file]});
+  await settle();
+  assert.equal(resumed,0);
+  branch();
+  paused({files:[{...file,mode:'off'}]});
+  await settle();
+  assert.equal(resumed,1);
+  assert.equal(x.button('Edit').attributes['aria-pressed'],'false');
+  assert.equal(x.button('Read').attributes['aria-pressed'],'false');
+  picked('/Late.md');
+  await picking;
+  assert.ok(!x.state.requests.some(([op])=>op==='share-chat-file'));
+  branch();
+  navigate(x,threadB);
+  paused({files:[]});
+  await settle();
+  assert.equal(resumed,1);
+});
+
+test('refresh cannot hide a pending draft grant and invalidation clears its marker',async t=>{
+  const x = await fixture(t);
+  const doc = healthy();
+  x.load(doc);
+  const panel=x.root.all('details').find(d=>d.textContent.includes('Add from My Files'));
+  let done;
+  x.files.request=()=>new Promise(resolve=>{done=resolve;});
+  const pending=x.button('Add from My Files').onclick();
+  await settle();
+  panel.open=true;
+  panel.dispatchEvent(new Event('toggle'));
+  done({files:[{fileId:'orchard',path:'Orchard.md',mode:'read'}]});
+  await pending;
+  assert.ok(doc.documentElement.dataset.webosFileDraft);
+  x.state.valid=false;
+  x.frame.contentWindow.navigation.dispatchEvent(new Event('currententrychange'));
+  assert.equal(doc.documentElement.dataset.webosFileDraft,undefined);
+  assert.ok(!panel.textContent.includes('Orchard.md'));
+  assert.equal(panel.hidden,true);
+});
+
+test('a failed pause restores controls, and late pause errors and reports stay scoped',async t=>{
+  const x=await fixture(t);
+  const doc=healthy();
+  x.load(doc);
+  const file={fileId:'orchard',path:'Orchard.md',mode:'edit'};
+  let fail, paused, changes=0, reports=0;
+  x.files.request=async(op,data)=>{
+    if (op==='pause-chat-files') return new Promise((yes,no)=>{paused=yes;fail=no;});
+    if (op==='open-chat-report') reports++;
+    if (op==='change-chat-access') changes++;
+    return {files:[file]};
+  };
+  navigate(x,threadA);
+  await settle();
+  const branch=()=>doc.dispatchEvent(new CustomEvent('webos:change-branch',{
+    cancelable:true,detail:{resume(){}}
+  }));
+  let signal, confirm;
+  x.host.ui={confirm:(_,opts)=>new Promise(done=>{confirm=done;signal=opts.signal;})};
+  const removal=x.button('Remove from chat').onclick();
+  branch();
+  assert.ok(signal.aborted);
+  confirm(true);
+  await removal;
+  assert.equal(changes,0);
+  fail(Error());
+  await settle();
+  await x.button('Edit').onclick();
+  assert.equal(changes,1);
+  branch();
+  const stale=fail;
+  doc.closest=()=>({href:base+'/ai-chat/webos-report/'+threadA});
+  doc.dispatchEvent(new Event('click',{cancelable:true}));
+  assert.equal(reports,0);
+  navigate(x,threadB);
+  navigate(x,threadA);
+  branch();
+  paused({files:[{...file,mode:'off'}]});
+  await settle();
+  stale(Error());
+  await settle();
+  assert.match(x.root.textContent,/File access paused after switching/);
 });

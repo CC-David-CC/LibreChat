@@ -111,7 +111,7 @@ function watchLaunch(frame, signal, valid, connect) {
   signal.addEventListener('abort',()=>observer?.disconnect(),{once:true});
 }
 
-function conversationFiles(host, frame, ctx, owner, valid, status) {
+function conversationFiles(host, frame, ctx, owner, valid, status, clearContext) {
   const panel = document.createElement('details');
   const summary = document.createElement('summary');
   const rows = document.createElement('div');
@@ -126,14 +126,31 @@ function conversationFiles(host, frame, ctx, owner, valid, status) {
   let draft;
   let displayedPath;
   let serial = 0;
+  let writing = 0;
+  let excerpt, viewGeneration = 0, scope = 0, attached;
+  let view = new AbortController();
+  const viewSignal = () => AbortSignal.any([host.signal,view.signal]);
+  function leaveScope() {
+    ++scope;
+    view.abort();
+    view = new AbortController();
+    dismiss();
+    clearContext?.();
+  }
+  function dismiss() {
+    ++viewGeneration;
+    excerpt?.remove();
+    excerpt = undefined;
+  }
   const request = (operation, data = {}) => ctx.files.request(operation, {resource:'ai-chat',thread,...data});
   function route() {
-    return frame.contentWindow.location.pathname.match(/^\/ai-chat\/c\/(new|[a-f0-9-]{36})\/?$/i)?.[1];
+    return frame.contentWindow?.location.pathname.match(/^\/ai-chat\/c\/(new|[a-f0-9-]{36})\/?$/i)?.[1];
   }
   function active(key) {
-    return valid() && key === thread && route() === displayedPath;
+    return !!key && valid() && attached === frame.contentDocument && key === thread && route() === displayedPath;
   }
   function show(files) {
+    const shown = scope;
     summary.textContent = 'Files in this chat ('+files.length+')';
     const focused = rows.contains(document.activeElement) ? document.activeElement.dataset : null;
     rows.replaceChildren();
@@ -181,10 +198,11 @@ function conversationFiles(host, frame, ctx, owner, valid, status) {
         button.style.minHeight = controlHeight;
         button.onclick = async () => {
           const key = thread;
+          if (!active(key) || writing || shown !== scope || !rows.contains(row)) return;
           if (mode === 'remove' && !await host.ui.confirm(
             'Your file stays in My Files. Earlier messages may still contain text from it.',
-            {title:'Remove from chat?',confirmLabel:'Remove from chat',signal:host.signal})) return;
-          if (!active(key)) return;
+            {title:'Remove from chat?',confirmLabel:'Remove from chat',signal:viewSignal()})) return;
+          if (!active(key) || shown !== scope || !rows.contains(row)) return;
           await update('change-chat-access',{fileId:file.fileId,mode}, {
             remove:'File removed from this chat.',off:'Read and edit are off.',read:'Chat can read this file. Editing is off.',edit:'Chat can read and edit this file.'
           }[mode]);
@@ -202,34 +220,50 @@ function conversationFiles(host, frame, ctx, owner, valid, status) {
   async function update(operation='list-chat-files',data={},notice='') {
     const key = thread;
     if (!key || !active(key)) return;
+    // Opening a panel also requests its list. A list started before a
+    // share completes can be empty and must not supersede the grant.
+    const mutation = operation !== 'list-chat-files';
+    if (writing) return;
+    if (mutation) dismiss();
     const generation = ++serial;
+    if (mutation) writing = generation;
     try {
       const result = await request(operation,data);
       if (active(key) && generation === serial) {
         show(result.files);
+        if (draft && operation === 'share-chat-file') {
+          frame.contentDocument.documentElement.dataset.webosFileDraft = draft;
+        }
         if (notice) status.textContent = notice;
       }
     } catch (error) {
-      if (active(key)) status.textContent = error.message || 'Your files could not be loaded.';
+      if (active(key) && generation === serial) {
+        status.textContent = error.message || 'Your files could not be loaded.';
+      }
+    } finally {
+      if (writing === generation) writing = 0;
     }
   }
   function sync() {
-    if (!valid()) return;
-    const path = route();
-    if (path === displayedPath) return;
+    const available = valid() && !!attached && attached === frame.contentDocument;
+    const path = available ? route() : undefined;
+    if (path === displayedPath && panel.hidden === !available) return;
+    leaveScope();
+    panel.hidden = !available;
+    ++serial;
+    writing = 0;
     displayedPath = path;
     rows.replaceChildren();
     status.textContent = '';
     summary.textContent = 'Files in this chat';
     draft = path === 'new' ? crypto.randomUUID() : undefined;
     thread = draft ? 'draft/'+draft : path;
-    delete frame.contentDocument.documentElement.dataset.webosFileDraft;
+    delete frame.contentDocument?.documentElement.dataset.webosFileDraft;
     add.disabled = !thread;
     const pending = host.w?.recordContext?.askAIChat;
     if (draft && pending?.owner === owner && active(thread)) {
       delete host.w.recordContext.askAIChat;
       panel.open = true;
-      frame.contentDocument.documentElement.dataset.webosFileDraft = draft;
       void update('share-chat-file', {path:pending.path.slice(1), expectedDigest:pending.digest},
         'Read only. Enter a question to send.');
     }
@@ -238,18 +272,55 @@ function conversationFiles(host, frame, ctx, owner, valid, status) {
   add.onclick = async () => {
     sync();
     const key = thread;
+    if (!active(key) || writing) return;
+    const picked = scope;
     try {
-      const path = await host.storage.pickAccountFile({extensions:['.docx','.txt','.md'],signal:host.signal});
-      if (!path || !active(key)) return;
-      if (draft) frame.contentDocument.documentElement.dataset.webosFileDraft = draft;
+      const path = await host.storage.pickAccountFile({extensions:['.docx','.txt','.md'],signal:viewSignal()});
+      if (!path || !active(key) || picked !== scope) return;
       await update('share-chat-file',{path:path.slice(1)},'File added to this chat.');
-    } catch (error) { if (active(key)) status.textContent = error.message; }
+    } catch (error) { if (picked === scope && active(key)) status.textContent = error.message; }
   };
   function attach() {
-    displayedPath = undefined;
-    sync();
     const doc = frame.contentDocument;
+    if (doc === attached) return;
+    attached = doc;
+    displayedPath = null;
+    sync();
+    if (!doc) return;
+    // Observe same-document route changes synchronously, including A to B to A.
+    const win = frame.contentWindow;
+    win.navigation?.addEventListener('currententrychange',sync,{signal:host.signal});
+    win.addEventListener?.('popstate',sync,{signal:host.signal});
+    doc.addEventListener('webos:change-branch', async event => {
+      event.preventDefault();
+      if (doc !== frame.contentDocument) return;
+      sync();
+      const key = thread;
+      if (!active(key) || writing) return;
+      leaveScope();
+      const generation = ++serial;
+      writing = generation;
+      try {
+        const result = await request('pause-chat-files');
+        if (!active(key) || generation !== serial) return;
+        if (result.files.some(file => file.mode !== 'off')) throw Error('File access still active.');
+        show(result.files);
+        status.textContent = 'File access paused after switching branches. Review files before sharing again.';
+        event.detail.resume();
+      } catch {
+        if (active(key) && generation === serial) {
+          writing = 0;
+          rows.replaceChildren();
+          summary.textContent = 'Files in this chat';
+          status.textContent = 'Could not pause file access. Review the files and try switching again.';
+          await update();
+        }
+      } finally {
+        if (writing === generation) writing = 0;
+      }
+    },{signal:host.signal});
     doc.addEventListener('click',async event => {
+      if (doc !== frame.contentDocument) return;
       const link = event.target.closest?.('a[href]');
       if (!link) return;
       const url = new URL(link.href);
@@ -259,9 +330,13 @@ function conversationFiles(host, frame, ctx, owner, valid, status) {
         event.stopImmediatePropagation();
         sync();
         const key = thread;
+        if (!active(key) || writing) return;
+        dismiss();
+        const generation = viewGeneration;
         try {
           const source = await request('open-chat-source',{label:citation[1]});
-          if (!active(key)) return;
+          if (!active(key) || viewGeneration !== generation || !link.isConnected ||
+              frame.contentDocument !== doc || link.href !== url.href) return;
           const dialog = document.createElement('dialog');
           const close = document.createElement('button');
           close.textContent = 'Close';
@@ -269,11 +344,14 @@ function conversationFiles(host, frame, ctx, owner, valid, status) {
           dialog.style.cssText='max-width:min(36rem,90vw);white-space:pre-wrap;overflow-wrap:anywhere';
           dialog.textContent = source.name+' · line '+source.line+'\n\n'+source.text+'\n\n';
           dialog.append(close);
-          dialog.onclose = () => dialog.remove();
-          host.signal.addEventListener('abort',()=>dialog.remove(),{once:true});
+          excerpt = dialog;
+          dialog.onclose = () => {
+            if (excerpt === dialog) excerpt = undefined;
+            dialog.remove();
+          };
           document.body.append(dialog);
           dialog.showModal();
-        } catch { if (active(key)) status.textContent = 'This source changed or is no longer shared.'; }
+        } catch { if (generation === viewGeneration && active(key)) status.textContent = 'This source changed or is no longer shared.'; }
         return;
       }
       const match = url.origin === location.origin && url.pathname.match(/^\/ai-chat\/webos-report\/([a-f0-9-]{36})$/i);
@@ -282,10 +360,12 @@ function conversationFiles(host, frame, ctx, owner, valid, status) {
       event.stopImmediatePropagation();
       sync();
       const key = thread;
+      if (!active(key) || writing) return;
+      const opened = scope;
       try {
         const file = await request('open-chat-report',{turn:match[1]});
-        if (active(key)) host.desktop.openAccountFile('wordcraft',{...file,owner},{matchAppOnly:true});
-      } catch { if (active(key)) status.textContent = 'This report could not be opened. Check My Files.'; }
+        if (opened === scope && active(key)) host.desktop.openAccountFile('wordcraft',{...file,owner},{matchAppOnly:true});
+      } catch { if (opened === scope && active(key)) status.textContent = 'This report could not be opened. Check My Files.'; }
     },{capture:true,signal:host.signal});
     const style = doc.createElement('style');
     style.textContent = 'a[href*="/ai-chat/webos-report/"]{display:inline-flex;padding:.55rem .9rem;border:1px solid currentColor;border-radius:.6rem;font-weight:600}';
@@ -293,7 +373,8 @@ function conversationFiles(host, frame, ctx, owner, valid, status) {
   }
   frame.addEventListener('load',attach,{signal:host.signal});
   if (frame.contentDocument?.readyState === 'complete') attach();
-  const timer = setInterval(sync,350);
+  const timer = setInterval(sync,100);
+  host.signal.addEventListener('abort',dismiss,{once:true});
   host.signal.addEventListener('abort',()=>clearInterval(timer),{once:true});
   panel.addEventListener('toggle',()=>{if(panel.open) void update();});
   return {panel,refresh:()=>{sync();return update();}};
@@ -328,11 +409,13 @@ export function mount(host) {
     const version = response.headers.get('X-WebOS-WordCraft');
     watchLaunch(frame, host.signal, () => current() && ctx.valid() && element.contains(frame), connectFiles);
     element.replaceChildren(price, frame);
+    let bar;
     if (host.chatAssistantBar) {
-      const bar = host.chatAssistantBar(host,ctx,()=>current() && ctx.valid(),'ai-chat',()=>({
-      selection:frame.contentWindow.getSelection()?.toString(),
-      thread:frame.contentWindow.location.pathname.match(/^\/ai-chat\/c\/([a-f0-9-]{36})$/i)?.[1]
-      }));
+      bar = host.chatAssistantBar(host,ctx,()=>current() && ctx.valid(),'ai-chat',()=>{
+        const route=frame.contentWindow.location.pathname.match(/^\/ai-chat\/c\/(new|[a-f0-9-]{36})\/?$/i);
+        if(!route)throw Error('Open a conversation first.');
+        return {selection:frame.contentWindow.getSelection()?.toString(),thread:route[1]==='new'?undefined:route[1]};
+      });
       element.prepend(bar);
       window.addEventListener('message',event=>{
         if (event.source===frame.contentWindow && event.origin===location.origin &&
@@ -368,7 +451,7 @@ export function mount(host) {
         input.focus();
         status.textContent = 'Selected '+selected.path;
       };
-      const files = version === '2' ? conversationFiles(host,frame,ctx,owner,()=>current() && ctx.valid(),status) : null;
+      const files = version === '2' ? conversationFiles(host,frame,ctx,owner,()=>current() && ctx.valid(),status,()=>bar?.clearContext?.()) : null;
       if (files) toolbar.append(files.panel);
       else for (const [label,mode] of [['Reference WebOS File','reference'],['Edit WebOS File','edit']]) {
         const button = document.createElement('button');

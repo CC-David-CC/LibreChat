@@ -28,7 +28,10 @@ function Row({ row, currentEditId, setCurrentEditId }: RowProps): ReactElement |
   const setSiblingIdx = useSetAtom(siblingIdxFamily(parentKey));
   const setSiblingIdxRev = useCallback(
     (value: number) => {
-      setSiblingIdx(siblingCount - value - 1);
+      const resume = () => setSiblingIdx(siblingCount - value - 1);
+      if (typeof document === 'undefined' || document.dispatchEvent(
+        new CustomEvent('webos:change-branch', { cancelable: true, detail: { resume } }),
+      )) resume();
     },
     [siblingCount, setSiblingIdx],
   );
