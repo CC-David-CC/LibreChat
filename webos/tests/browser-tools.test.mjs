@@ -1,0 +1,105 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {browserToolBridge} from '../app.mjs';
+
+const thread = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+const turn = () => new Promise(resolve=>setImmediate(resolve));
+function fixture(t) {
+  const state = {thread,valid:true,policy:{revision:'one',calculator:true,applications:false},calls:[],sockets:[]};
+  const abort = new AbortController();
+  globalThis.window = new EventTarget();
+  globalThis.location = new URL('https://desktop.invalid/');
+  globalThis.WebSocket = class {
+    constructor(url) {this.url=url;this.readyState=1;this.responses=[];state.sockets.push(this);}
+    close() { this.readyState=3;this.onclose?.(); }
+    send(text) {this.responses.push(JSON.parse(text));}
+    call(data={}) {return this.onmessage({data:JSON.stringify({id:'1',action:'list',thread,revision:'one',request:{turn:'a'.repeat(32)},...data})});}
+  };
+  t.after(()=>{abort.abort();delete globalThis.window;delete globalThis.location;delete globalThis.WebSocket;});
+  const host = {signal:abort.signal,assistantCommands:scope=>async(action,request,c)=>{
+    if (!await scope(c))return null;
+    state.calls.push({action,request,signal:c.signal});
+    if (state.wait) await state.wait;
+    return action==='list' ? {id:'token',commands:[]} : 42;
+  }};
+  const ctx={valid:()=>state.valid,files:{request:async(op,data)=>{
+    assert.equal(op,'assistant-tools');
+    assert.equal(data.resource,'ai-chat');
+    return state.policy;
+  }}};
+  const bridge=browserToolBridge(host,ctx,()=>state.valid,()=>state.thread);
+  return Object.assign(state,{abort,bridge});
+}
+
+test('no transport for a draft, invalid endpoint, ungranted tools or lost account',async t=>{
+  const s=fixture(t);
+  s.thread='new';
+  await s.bridge.refresh();
+  s.thread=thread;
+  location.protocol='http:';
+  await s.bridge.refresh();
+  location.protocol='https:';
+  s.policy.calculator=false;
+  await s.bridge.refresh();
+  s.valid=false;
+  s.policy.calculator=true;
+  await s.bridge.refresh();
+  assert.equal(s.sockets.length,0);
+});
+
+test('only new, matching commands can execute, and results require fresh permission',async t=>{
+  const s=fixture(t);
+  await s.bridge.refresh();
+  const [socket]=s.sockets;
+  assert.equal(socket.url,'wss://desktop.invalid/ai-chat/webos-tools?thread='+thread);
+  await socket.call();
+  await socket.call();
+  await socket.call({id:'2',action:'execute',request:{index:0,turn:'a'.repeat(32)}});
+  await socket.call({id:'3',action:'execute',revision:'other'});
+  await socket.call({id:'4',thread:'unrelated'});
+  await socket.call({id:'5',action:'delete'});
+  assert.deepEqual(socket.responses.map(r=>r.result),[{id:'token',commands:[]},42,null,null,null]);
+  let release;
+  s.wait=new Promise(resolve=>{release=resolve;});
+  const result=socket.call({id:'6',action:'execute'});
+  await turn();
+  s.policy.revision='two';
+  release();
+  await result;
+  assert.equal(socket.responses.at(-1).result,null);
+  await socket.call({id:'7'});
+  assert.equal(s.calls.length,3);
+});
+
+test('changing thread, revoking access or signing out cancels an in-flight command',async t=>{
+  for (const reason of ['thread','revoke','close']) {
+    const s=fixture(t);
+    await s.bridge.refresh();
+    const [socket]=s.sockets;
+    let release;
+    s.wait=new Promise(resolve=>{release=resolve;});
+    const result=socket.call();
+    await turn();
+    if (reason==='thread') {s.thread='new';await s.bridge.refresh();}
+    if (reason==='revoke') {s.policy.calculator=false;window.dispatchEvent(new Event('webos:assistant-tools-changed'));}
+    if (reason==='close') s.abort.abort();
+    release();
+    await result;
+    assert.equal(s.calls[0].signal.aborted,true);
+    assert.equal(socket.readyState,3);
+    assert.deepEqual(socket.responses,[]);
+    s.abort.abort();
+  }
+});
+
+test('transient disconnect rechecks permissions and reconnects after backoff',async t=>{
+  const s=fixture(t);
+  location.href='http://127.0.0.1:5189/';
+  await s.bridge.refresh();
+  const [socket]=s.sockets;
+  assert.ok(socket.url.startsWith('ws://127.0.0.1:5189/'));
+  socket.close();
+  assert.equal(s.sockets.length,1);
+  await new Promise(resolve=>setTimeout(resolve,1100));
+  assert.equal(s.sockets.length,2);
+});

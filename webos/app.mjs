@@ -380,6 +380,95 @@ function conversationFiles(host, frame, ctx, owner, valid, status, clearContext)
   return {panel,refresh:()=>{sync();return update();}};
 }
 
+// Bound to one saved conversation in the signed-in desktop. The session cookie
+// stays in the browser and the iframe never receives an executable command.
+export function browserToolBridge(host, ctx, current, route) {
+  let connection, timer, backoff = 1000;
+  const active = c => c === connection && !c.signal.aborted && current() &&
+    ctx.valid() && route() === c.thread;
+  function stop() {
+    clearTimeout(timer);
+    const old = connection;
+    connection = undefined;
+    old?.controller.abort();
+    old?.socket?.close();
+  }
+  function retry(c) {
+    if (!active(c)) return;
+    stop();
+    timer = setTimeout(refresh, backoff);
+    backoff = Math.min(backoff * 2, 60000);
+  }
+  async function permissions(c) {
+    if (!active(c)) return null;
+    const policy = await ctx.files.request('assistant-tools',{resource:'ai-chat',thread:c.thread});
+    if (!active(c) || typeof policy?.revision !== 'string' || !policy.revision ||
+        (policy.calculator !== true && policy.applications !== true)) return null;
+    return policy;
+  }
+  async function refresh() {
+    stop();
+    if (!current() || !ctx.valid() || host.signal.aborted) return;
+    const thread = route();
+    if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(thread) ||
+        thread === '00000000-0000-0000-0000-000000000000') return;
+    const url = new URL('/ai-chat/webos-tools',location.origin);
+    if (url.protocol === 'https:') url.protocol = 'wss:';
+    else if (url.protocol === 'http:' && ['localhost','127.0.0.1','[::1]'].includes(url.hostname)) url.protocol = 'ws:';
+    else return;
+    url.searchParams.set('thread',thread);
+    const controller = new AbortController();
+    const c = connection = {controller,thread,signal:controller.signal};
+    try {
+      const initial = await permissions(c);
+      if (!active(c)) return;
+      if (!initial) {
+        // A desktop settings change wakes the bridge immediately. Check less
+        // often for grants made in a separate window or browser.
+        timer = setTimeout(refresh,60000);
+        return;
+      }
+      const revision = initial.revision;
+      const scope = async context => {
+        if (context.signal !== c.signal || !active(c)) return null;
+        const policy = await permissions(c);
+        if (!policy || policy.revision !== revision) return null;
+        return {key:JSON.stringify([thread,revision,context.turn]), calculator:policy.calculator===true,
+          applications:policy.applications===true};
+      };
+      // A new dispatcher discards all old list IDs, including on A to B to A.
+      const commands = host.assistantCommands(scope);
+      const socket = c.socket = new WebSocket(url.href);
+      socket.onclose = () => retry(c);
+      const seen = new Set();
+      socket.onmessage = async event => {
+        if (!active(c) || typeof event.data !== 'string' || event.data.length > 16384) return;
+        let data;
+        try { data = JSON.parse(event.data); } catch { return; }
+        const id = data?.id;
+        if (typeof id !== 'string' || !id || id.length > 128 || seen.has(id)) return;
+        if (seen.size >= 1024) return retry(c);
+        seen.add(id);
+        let result = null;
+        try {
+          const context={...c,turn:data.request?.turn};
+          if (/^[a-f0-9]{32}$/.test(context.turn) && data.thread === thread && data.revision === revision &&
+              ['list','execute'].includes(data.action) && await scope(context)) {
+            const reply = await commands(data.action,data.request,context);
+            if (await scope(context)) result = reply ?? null;
+          }
+        } catch { /* Deny on transport, permission or command errors. */ }
+        if (!active(c) || socket.readyState !== 1) return;
+        backoff = 1000;
+        socket.send(JSON.stringify({id,result}));
+      };
+    } catch { retry(c); }
+  }
+  host.signal.addEventListener('abort',stop,{once:true});
+  window.addEventListener('webos:assistant-tools-changed',refresh,{signal:host.signal});
+  return {refresh,stop};
+}
+
 export function mount(host) {
   const session = host.session();
   const owner = host.storage.signedInSubject();
@@ -389,6 +478,7 @@ export function mount(host) {
   element.style.cssText = 'display:flex;flex-direction:column;padding:0;overflow:hidden';
   element.textContent = 'Opening AI Chat…';
   const current = () => !host.signal.aborted && session === host.session() && owner === host.storage.signedInSubject();
+  let bridge;
   const ready = (async () => {
     const ctx = await host.storage.accountFileContext();
     if (!current() || !ctx.valid()) return;
@@ -451,7 +541,14 @@ export function mount(host) {
         input.focus();
         status.textContent = 'Selected '+selected.path;
       };
-      const files = version === '2' ? conversationFiles(host,frame,ctx,owner,()=>current() && ctx.valid(),status,()=>bar?.clearContext?.()) : null;
+      if (version === '2' && host.assistantCommands) {
+        bridge = browserToolBridge(host,ctx,current,()=>frame.contentDocument &&
+          frame.contentWindow.location.pathname.match(/^\/ai-chat\/c\/([a-f0-9-]{36})\/?$/i)?.[1]);
+      }
+      const files = version === '2' ? conversationFiles(host,frame,ctx,owner,()=>current() && ctx.valid(),status,()=>{
+        bar?.clearContext?.();
+        void bridge?.refresh();
+      }) : null;
       if (files) toolbar.append(files.panel);
       else for (const [label,mode] of [['Reference WebOS File','reference'],['Edit WebOS File','edit']]) {
         const button = document.createElement('button');
@@ -503,5 +600,5 @@ export function mount(host) {
       void listen();
     }
   })();
-  return {element, ready, dispose() { element.replaceChildren(); }};
+  return {element, ready, dispose() { bridge?.stop(); element.replaceChildren(); }};
 }
