@@ -188,7 +188,8 @@ test('the first turn uses a separate nonce only for the local chat POST',async t
 });
 
 test('only a saved, matching, single-use Files offer can prepare a conversion',async t=>{
-  for (const mode of ['success','wrong','args','draft','replay','thread','stop','pending','close','revision','offer','legacy']) {
+  for (const mode of ['success','wrong','args','draft','replay','thread','stop','pending','close','revision','offer','legacy',
+                      'withdraw','unbound','stale','older-broker','superseded']) {
     const s=fixture(t);
     s.policy.applications=true;
     if(mode==='draft')s.thread='draft/'+thread;
@@ -200,13 +201,24 @@ test('only a saved, matching, single-use Files offer can prepare a conversion',a
     const commands=[{appId:'files',windowId:'2',id:'inspect-folder'},{appId:'files',windowId:'2',id:'review-convert'}];
     s.audio={id:list,commands,conversionConsent:mode==='legacy'?0:1,
       convertOffers:[{index:mode==='offer'?0:1,revision:5,digest}]};
-    await socket.call({id:'catalog',thread:s.thread,request:{turn:turnId}});
+    const epoch=101;
+    if(!['draft','unbound'].includes(mode))
+      s.bridge.starting()({conversationId:thread,streamId:thread,status:'started',generationCreatedAt:epoch});
+    await socket.call({id:'catalog',thread:s.thread,request:{turn:turnId},
+      conversionGeneration:mode==='older-broker'?undefined:mode==='stale'?epoch-1:epoch});
     const listing=socket.responses[0].result;
-    if (['legacy','draft','offer'].includes(mode)) {
+    if(mode==='older-broker'){
+      assert.equal(listing.conversionWrapper,undefined);
+      assert.equal(listing.commands[0].id,'inspect-folder');
+      s.bridge.stop();
+      continue;
+    }
+    if (['legacy','draft','offer','unbound','stale'].includes(mode)) {
       assert.equal(listing,null);
       s.bridge.stop();
       continue;
     }
+    assert.equal(socket.responses[0].conversionGeneration,epoch);
     assert.equal(listing.conversionWrapper,1);
     assert.equal(s.calls[0].conversion,1);
     assert.ok(!JSON.stringify(listing).includes(path));
@@ -216,9 +228,10 @@ test('only a saved, matching, single-use Files offer can prepare a conversion',a
     if(mode==='args')args.name='overwrite.flac';
     const request={turn:turnId,id:list,index:1,args};
     let finish;
-    if(['stop','close'].includes(mode))s.wait=new Promise(resolve=>finish=resolve);
-    const active=socket.call({id:'review',action:'execute',thread:mode==='thread'?'different':thread,request});
-    const cancel=(type='cancel-convert',extra={})=>socket.call({id:'review',type,...extra});
+    if(['stop','close','withdraw','superseded'].includes(mode))s.wait=new Promise(resolve=>finish=resolve);
+    const active=socket.call({id:'review',action:'execute',thread:mode==='thread'?'different':thread,request,
+      conversionGeneration:epoch});
+    const cancel=(type='cancel-convert',extra={})=>socket.call({id:'review',type,conversionGeneration:epoch,...extra});
     if(mode==='pending')await cancel();
     if(finish){
       while(s.calls.length<2)await turn();
@@ -226,18 +239,25 @@ test('only a saved, matching, single-use Files offer can prepare a conversion',a
       assert.notEqual(signal,s.calls[0].signal);
       await cancel('cancel-blank');
       await cancel('cancel-convert',{revision:'another'});
+      await cancel('cancel-convert',{conversionGeneration:epoch-1});
+      s.bridge.withdraw({conversationId:thread,generationCreatedAt:epoch-1});
       assert.equal(signal.aborted,false);
       if(mode==='stop')await cancel();
+      else if(mode==='withdraw')s.bridge.withdraw({conversationId:thread,generationCreatedAt:epoch});
+      else if(mode==='superseded')s.bridge.starting();
       else s.bridge.stop();
       assert.equal(signal.aborted,true);
       finish();
     }
     await active;
-    if(mode==='replay')await socket.call({id:'another',action:'execute',request});
-    if(['stop','pending','close','thread'].includes(mode))assert.equal(socket.responses.length,1);
+    if(mode==='withdraw')assert.deepEqual(socket.responses[1],{
+      id:'review',result:null,conversionGeneration:epoch,reviewWithdrawn:true});
+    if(mode==='replay')await socket.call({id:'another',action:'execute',request,conversionGeneration:epoch});
+    if(['stop','pending','close','thread','superseded'].includes(mode))assert.equal(socket.responses.length,1,mode);
     if(['success','replay'].includes(mode)){
       assert.equal(s.calls.length,2);
       assert.deepEqual(socket.responses[1].result,{status:'prepared'});
+      assert.equal(socket.responses[1].conversionGeneration,epoch);
       assert.ok(s.calls[1].signal.aborted);
     }else if(!finish)assert.equal(s.calls.length,1);
     s.bridge.stop();

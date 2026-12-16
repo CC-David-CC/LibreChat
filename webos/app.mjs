@@ -432,7 +432,9 @@ export function bindToolDraft(win, signal, begin, reviews) {
         options={...options,headers};
       }
       const response=fetch.call(win,input,options);
-      if(accept)void Promise.resolve(response).then(r=>
+      // Subscribe on the iframe's own promise before its reader consumes the body.
+      // Wrapping a cross-realm promise first can schedule the clone too late.
+      if(accept)void response.then(r=>
         r.ok&&r.headers.get('content-type')?.includes('application/json')?r.clone().json():null
       ).then(accept).catch(()=>{});
       return response;
@@ -631,8 +633,13 @@ export function browserToolBridge(host, ctx, current, route, notice=()=>{}) {
           return;
         }
         if (data.type === 'cancel-blank' || data.type === 'cancel-convert') {
-          if (data.thread === thread && data.revision === revision)
-            (data.type === 'cancel-blank' ? pendingBlanks : pendingConversions).get(id)?.abort();
+          if (data.thread === thread && data.revision === revision) {
+            if (data.type === 'cancel-blank') pendingBlanks.get(id)?.abort();
+            else {
+              const pending = pendingConversions.get(id);
+              if (pending && pending.epoch === data.conversionGeneration) pending.controller.abort();
+            }
+          }
           return;
         }
         if (seen.has(id)) return;
@@ -651,17 +658,35 @@ export function browserToolBridge(host, ctx, current, route, notice=()=>{}) {
         let reviewed;
         const blank = ['document-editor','spreadsheet'].includes(data.request?.explicitBlank);
         const canConvert = !draft && !blank && typeof AbortSignal.any === 'function';
+        // Files review belongs to the saved generation observed by this iframe.
+        // A generic catalog or a second tab cannot enable its conversion action.
+        const converting = canConvert && run?.epoch && run.epoch === data.conversionGeneration &&
+          !run.signal.aborted && data.thread === thread && data.revision === revision;
+        if (data.conversionGeneration !== undefined && (!converting || data.reviewGeneration !== undefined)) {
+          if (data.thread !== thread || data.revision !== revision) return;
+          socket.send(JSON.stringify({id,result:null}));
+          return;
+        }
+        if (converting && data.action === 'list') {
+          if (run.turn) return;
+          run.turn = context.turn;
+        }
         const offer = data.action === 'execute' && conversions.get(data.request?.id);
         const conversion = offer && offer.index === data.request?.index;
+        if (converting && data.action === 'execute' && !conversion) {
+          socket.send(JSON.stringify({id,result:null}));
+          return;
+        }
         let timer;
         if (canConvert && data.action === 'list') context.conversionConsent = 1;
         if (conversion) {
-          if (!canConvert || offer.used || context.turn !== offer.turn || performance.now() >= offer.expires ||
+          if (!converting || offer.run !== run || offer.used || context.turn !== offer.turn ||
+              context.turn !== run.turn || performance.now() >= offer.expires ||
               data.thread !== thread || data.revision !== revision) return;
           offer.used = true;
           const controller = new AbortController();
-          pendingConversions.set(id,controller);
-          context.signal = AbortSignal.any([c.signal,controller.signal]);
+          pendingConversions.set(id,{controller,epoch:run.epoch});
+          context.signal = AbortSignal.any([run.signal,controller.signal]);
           scopedSignals.add(context.signal);
           timer = setTimeout(() => controller.abort(),28000);
         }
@@ -734,10 +759,12 @@ export function browserToolBridge(host, ctx, current, route, notice=()=>{}) {
                     !reply.id || conversions.has(reply.id) || reply.conversionConsent !== 1 ||
                     !Array.isArray(reply.convertOffers) || !reply.convertOffers.length || reply.convertOffers.length > 50 ||
                     !reply.convertOffers.every(row=>row?.index===index)) throw Error('Invalid conversion offer.');
-                if (conversions.size >= 32) conversions.delete(conversions.keys().next().value);
-                conversions.set(reply.id,{index,turn:context.turn,expires:performance.now()+120000,used:false,
-                  rows:reply.convertOffers.map(({revision,digest})=>({revision,digest}))});
-                result = {...reply,conversionWrapper:1};
+                if (converting && c.review === run && !run.signal.aborted) {
+                  conversions.clear();
+                  conversions.set(reply.id,{index,run,turn:context.turn,expires:performance.now()+90000,used:false,
+                    rows:reply.convertOffers.map(({revision,digest})=>({revision,digest}))});
+                  result = {...reply,conversionWrapper:1};
+                } else result = reply;
               } else result = reply ?? null;
             }
           }
@@ -745,13 +772,17 @@ export function browserToolBridge(host, ctx, current, route, notice=()=>{}) {
         finally {
           withdrawn = context.signal.aborted;
           clearTimeout(timer);
-          pendingConversions.get(id)?.abort();
+          pendingConversions.get(id)?.controller.abort();
           pendingConversions.delete(id);
           pendingBlanks.get(id)?.abort();
           pendingBlanks.delete(id);
           scopedSignals.delete(context.signal);
         }
         if(run?.pending===id)run.pending=undefined;
+        if (converting && run.withdrawn && active(c) && socket.readyState === 1) {
+          socket.send(JSON.stringify({id,result:null,conversionGeneration:run.epoch,reviewWithdrawn:true}));
+          return;
+        }
         if (!active(c) || withdrawn || socket.readyState !== 1) {
           context.clearModelReview?.();
           return;
@@ -762,6 +793,8 @@ export function browserToolBridge(host, ctx, current, route, notice=()=>{}) {
         if(guarded&&(!context.guardSignal||context.guardSignal.aborted||!context.guardReady))result=null;
         if(!result)context.clearModelReview?.();
         const reply = {id,result};
+        if (converting && c.review === run && !run.signal.aborted)
+          reply.conversionGeneration = run.epoch;
         // The socket can beat the authenticated Stop POST back to the gateway.
         if(guarded&&run.withdrawn)Object.assign(reply,{result:null,reviewGeneration:run.epoch,reviewWithdrawn:true});
         if(context.guardSignal&&context.guardReady&&result&&c.review===run&&!run.signal.aborted){
