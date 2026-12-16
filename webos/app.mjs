@@ -430,10 +430,29 @@ export function browserToolBridge(host, ctx, current, route, notice=()=>{}) {
   let connection, timer, backoff = 1000;
   const active = c => c === connection && !c.signal.aborted && current() &&
     ctx.valid() && route() === c.thread;
+  // A return control can focus an existing window only. No socket, command
+  // signal, listing or permission is reused across the first save.
+  function retainReturn(c) {
+    const match = c?.returnMatch;
+    if (!match || !c.draft || c.socket?.readyState !== 1 || c.signal.aborted ||
+        !current() || !ctx.valid() || host.signal.aborted || route() !== match.destination ||
+        performance.now() >= match.until) return;
+    const desktop = host.desktop, chat = host.w;
+    const editor = desktop?.windows.find(w => String(w.id) === match.windowId && w.app === match.app);
+    if (!chat || !editor || !desktop.windows.includes(chat) || editor.ownerSub !== chat.ownerSub ||
+        chat.workspace !== desktop.current || editor.workspace !== desktop.current ||
+        ![chat.id,editor.id].includes(desktop.active) || chat.minimized || chat.rolled) return;
+    const navigation = c.navigation;
+    c.navigation = undefined;
+    return {navigation, revision:match.revision};
+  }
   function stop() {
     clearTimeout(timer);
     const old = connection;
     connection = undefined;
+    old?.navigation?.abort();
+    clearTimeout(old?.returnExpiry);
+    if (old) old.returnMatch = undefined;
     old?.controller.abort();
     old?.socket?.close();
   }
@@ -454,25 +473,31 @@ export function browserToolBridge(host, ctx, current, route, notice=()=>{}) {
     // Never claim on a reconnect, a settings event, or after the old transport failed.
     const transfer = promote === true && connection?.draft && !connection.signal.aborted &&
       connection.socket?.readyState === 1 ? connection.listing : null;
+    const retained = promote === true ? retainReturn(connection) : null;
     stop();
-    if (!current() || !ctx.valid() || host.signal.aborted) return;
+    if (!current() || !ctx.valid() || host.signal.aborted) return retained?.navigation.abort();
     const thread = route();
     const draft=thread?.startsWith('draft/');
     const id=draft?thread.slice(6):thread;
     if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(id) ||
-        id === '00000000-0000-0000-0000-000000000000') return;
+        id === '00000000-0000-0000-0000-000000000000') return retained?.navigation.abort();
     const url = new URL('/ai-chat/webos-tools',location.origin);
     if (url.protocol === 'https:') url.protocol = 'wss:';
     else if (url.protocol === 'http:' && ['localhost','127.0.0.1','[::1]'].includes(url.hostname)) url.protocol = 'ws:';
-    else return;
+    else return retained?.navigation.abort();
     url.searchParams.set(draft?'draft':'thread',id);
     const controller = new AbortController();
-    const c = connection = {controller,thread,draft,signal:controller.signal};
+    const c = connection = {controller,thread,draft,signal:controller.signal,
+      navigation:retained?.navigation ?? new AbortController()};
     const listAgain = () => {
       if (active(c)) notice('Ask to list the file again in this conversation before opening it.');
     };
     try {
       const initial = await permissions(c);
+      if (retained && (!initial?.applications || initial.revision !== retained.revision || !active(c))) {
+        retained.navigation.abort();
+        c.navigation = new AbortController();
+      }
       if (!active(c)) return;
       if (!initial) {
         if (transfer) listAgain();
@@ -484,10 +509,14 @@ export function browserToolBridge(host, ctx, current, route, notice=()=>{}) {
       const revision = initial.revision;
       // A reconnect or a navigation gets a fresh inspection scope, even on a return to this thread.
       const fileScopeKey = JSON.stringify([thread, revision, crypto.randomUUID()]);
+      const pendingBlanks = new Map();
+      // Only a pending explicit blank launch can use a child signal.
+      const blankSignals = new WeakSet();
       const scope = async context => {
-        if (context.signal !== c.signal || !active(c)) return null;
+        const signal = context.signal;
+        if ((signal !== c.signal && !blankSignals.has(signal)) || signal.aborted || !active(c)) return null;
         const policy = await permissions(c);
-        if (!policy || policy.revision !== revision) return null;
+        if (!policy || policy.revision !== revision || signal.aborted || !active(c)) return null;
         return {key:JSON.stringify([thread,revision,context.turn]), fileScopeKey, calculator:policy.calculator===true,
           applications:policy.applications===true};
       };
@@ -540,14 +569,34 @@ export function browserToolBridge(host, ctx, current, route, notice=()=>{}) {
         try { data = JSON.parse(event.data); } catch { return; }
         if (data?.type === 'listing-claim') return acceptClaim?.(data);
         const id = data?.id;
-        if (typeof id !== 'string' || !id || id.length > 128 || seen.has(id)) return;
+        if (typeof id !== 'string' || !id || id.length > 128) return;
+        if (data.type === 'cancel-blank') {
+          if (data.thread === thread && data.revision === revision)
+            pendingBlanks.get(id)?.abort();
+          return;
+        }
+        if (seen.has(id)) return;
         if (seen.size >= 1024) return retry(c);
         seen.add(id);
-        if (claimReady) await claimReady;
-        if (!active(c)) return;
-        let result = null;
+        let result = null, withdrawn = false;
         const context={signal:c.signal,thread,draft,turn:data.request?.turn};
+        const blank = ['document-editor','spreadsheet'].includes(data.request?.explicitBlank);
+        if (blank && data.action === 'execute') {
+          if (typeof AbortSignal.any !== 'function') return;
+          const controller = new AbortController();
+          context.signal = AbortSignal.any([c.signal,controller.signal]);
+          context.navigationSignal = c.navigation.signal;
+          pendingBlanks.set(id,controller);
+          blankSignals.add(context.signal);
+          if (draft) {
+            if (c.blankAttempted) c.ambiguousReturn = true;
+            c.blankAttempted = true;
+            c.returnMatch = undefined;
+          }
+        }
         try {
+          if (claimReady) await claimReady;
+          if (!active(c) || context.signal.aborted) return;
           if (/^[a-f0-9]{32}$/.test(context.turn) && data.thread === thread && data.revision === revision &&
               ['list','execute'].includes(data.action) && await scope(context)) {
             if (draft && data.action==='execute' && data.listingProof===true && /^[a-f0-9]{32}$/.test(id))
@@ -556,9 +605,27 @@ export function browserToolBridge(host, ctx, current, route, notice=()=>{}) {
             if (await scope(context)) result = reply ?? null;
           }
         } catch { /* Deny on transport, permission or command errors. */ }
-        if (!active(c) || socket.readyState !== 1) return;
+        finally {
+          withdrawn = context.signal.aborted;
+          pendingBlanks.get(id)?.abort();
+          pendingBlanks.delete(id);
+          blankSignals.delete(context.signal);
+        }
+        if (!active(c) || withdrawn || socket.readyState !== 1) return;
         backoff = 1000;
-        socket.send(JSON.stringify({id,result}));
+        const reply = {id,result};
+        if (blank && data.action === 'list' && typeof AbortSignal.any === 'function') reply.blankCancel=1;
+        socket.send(JSON.stringify(reply));
+        if (draft && blank && data.action === 'execute' && !c.ambiguousReturn && active(c) &&
+            result?.status === 'opened' && typeof result === 'object' && !Array.isArray(result) &&
+            Object.keys(result).length === 3 && result.appId === data.request.explicitBlank &&
+            typeof result.windowId === 'string' && /^[1-9][0-9]{0,15}$/.test(result.windowId) &&
+            typeof data.blankDestination === 'string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(data.blankDestination) &&
+            data.blankDestination !== '00000000-0000-0000-0000-000000000000') {
+          c.returnMatch = {destination:data.blankDestination, revision, app:result.appId,
+            windowId:result.windowId, until:performance.now()+30000};
+          c.returnExpiry = setTimeout(()=>{ c.returnMatch = undefined; },30000);
+        }
         if (draft && data.action==='execute' && Array.isArray(result?.entries) &&
             result.entries.some(row=>row.directory===false && /\.txt$/i.test(row.path))) {
           c.listing={id,draft:thread,revision,ticket:context.listingTicket};

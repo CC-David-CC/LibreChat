@@ -18,8 +18,9 @@ function fixture(t) {
   t.after(()=>{abort.abort();delete globalThis.window;delete globalThis.location;delete globalThis.WebSocket;});
   const host = {signal:abort.signal,assistantCommands:scope=>Object.assign(async(action,request,c)=>{
     if (!await scope(c))return null;
-    state.calls.push({action,request,signal:c.signal});
+    state.calls.push({action,request,signal:c.signal,navigation:c.navigationSignal});
     if (state.wait) await state.wait;
+    if (state.blank && request.explicitBlank && action==='execute') return state.blank;
     if (c.listingTicket) {
       state.ticket=c.listingTicket;
       return {directory:'',revision:7,total:1,entries:[{path:'Test.txt',name:'Test.txt',directory:false}]};
@@ -37,7 +38,7 @@ function fixture(t) {
     return state.policy;
   }}};
   const bridge=browserToolBridge(host,ctx,()=>state.valid,()=>state.thread,msg=>state.notice=msg);
-  return Object.assign(state,{abort,bridge});
+  return Object.assign(state,{abort,bridge,host});
 }
 
 test('no transport for a draft, invalid endpoint, ungranted tools or lost account',async t=>{
@@ -181,4 +182,114 @@ test('the first turn uses a separate nonce only for the local chat POST',async t
   s.abort.abort();
   win.fetch('api/agents/chat',post);
   assert.deepEqual(sent,[thread,undefined,undefined,thread,undefined]);
+});
+
+test('withdraw only the pending blank confirmation on the issuing socket',async t=>{
+  const s=fixture(t);
+  s.policy.applications=true;
+  await s.bridge.refresh();
+  const [socket]=s.sockets;
+  const ask=(id,action='execute')=>socket.call({id,action,request:{turn:id,explicitBlank:'spreadsheet'}});
+  const [listing,a,b,c]=['1','2','3','4'].map(x=>x.repeat(32));
+  await ask(listing,'list');
+  assert.equal(socket.responses[0].blankCancel,1);
+  const lifetime=s.calls[0].signal;
+  let finish;
+  s.wait=new Promise(resolve=>{finish=resolve;});
+  const first=ask(a),second=ask(b),other=socket.call({id:c,action:'execute'});
+  await turn();
+  const [one,two,normal]=s.calls.slice(1).map(call=>call.signal);
+  assert.notEqual(one,two);
+  assert.equal(normal,lifetime);
+  const withdraw=(id,params={})=>socket.call({type:'cancel-blank',id,...params});
+  await withdraw(a,{revision:'stale'});
+  await withdraw(a,{thread:'other'});
+  await withdraw(c);
+  assert.ok(!one.aborted&&!two.aborted&&!normal.aborted);
+  await withdraw(a);
+  assert.ok(one.aborted&&!two.aborted&&!lifetime.aborted);
+  finish();
+  await Promise.all([first,second,other]);
+  assert.deepEqual(socket.responses.map(x=>x.id),[listing,b,c]);
+  await withdraw(b);
+  await ask(a);
+  assert.ok(two.aborted&&!lifetime.aborted);
+  assert.equal(s.calls.length,4);
+  assert.equal(socket.readyState,1);
+  s.bridge.stop();
+  assert.ok(two.aborted&&lifetime.aborted);
+});
+
+test('withdrawal during a permission check prevents a late blank dispatch',async t=>{
+  const s=fixture(t);
+  s.policy.applications=true;
+  await s.bridge.refresh();
+  const [socket]=s.sockets;
+  const id='b'.repeat(32);
+  const late=socket.call({id,action:'execute',request:{turn:id,explicitBlank:'document-editor'}});
+  await socket.call({id,type:'cancel-blank'});
+  await late;
+  assert.deepEqual(s.calls,[]);
+  assert.deepEqual(socket.responses,[]);
+});
+
+test('only a direct authenticated first save retains window focus, never an approval',async t=>{
+  for (const app of ['spreadsheet','document-editor']) {
+    for (const mode of ['saved','first','wrong','revision','off','missing','malformed','replayed','ambiguous',
+      'closed','takeover','workspace','reconnect','signout','reload','unconfirmed','extra','before-reply','policy-event']) {
+      const s=fixture(t);
+      const draft='draft/'+crypto.randomUUID();
+      const chat=s.host.w={id:2,app:'ai-chat',workspace:0,ownerSub:'local'};
+      const editor={id:3,app,workspace:0,ownerSub:'local'};
+      const desktop=s.host.desktop={active:3,current:0,windows:[chat,editor]};
+      s.thread=mode==='saved'?thread:draft;
+      s.policy.applications=true;
+      await s.bridge.refresh();
+      const [old]=s.sockets;
+      s.blank={status:mode==='unconfirmed'?'other':'opened',appId:app,windowId:'3'};
+      if (mode==='extra')s.blank.other=true;
+      const execute={id:'1'.repeat(32),thread:s.thread,action:'execute',
+        blankDestination:mode==='missing'?undefined:mode==='malformed'?'wrong':thread,
+        request:{turn:'2'.repeat(32),explicitBlank:app}};
+      let done;
+      if (mode==='before-reply')s.wait=new Promise(resolve=>{done=resolve;});
+      const pending=old.call(execute);
+      await turn();
+      const [{signal,navigation,request}]=s.calls;
+      assert.ok(navigation && !navigation.aborted);
+      assert.ok(!JSON.stringify(request).includes(thread));
+      if (mode==='ambiguous')await old.call({...execute,id:'3'.repeat(32)});
+      if (mode==='revision')s.policy.revision='changed';
+      if (mode==='off')s.policy.applications=false;
+      if (mode==='closed')desktop.windows.shift();
+      if (mode==='takeover')desktop.active=9;
+      if (mode==='workspace')desktop.current=1;
+      if (mode==='signout')s.valid=false;
+      if (mode==='reload')s.abort.abort();
+      if (mode==='reconnect')old.close();
+      if (mode!=='saved') {
+        s.thread=mode==='wrong'?crypto.randomUUID():thread;
+        await s.bridge.refresh(mode==='policy-event'?new Event('webos:assistant-tools-changed'):true);
+      }
+      done?.();
+      await pending;
+      assert.ok(signal.aborted,mode);
+      assert.equal(navigation.aborted,!['saved','first','replayed'].includes(mode),mode);
+      assert.ok(!JSON.stringify(old.responses).includes(thread));
+      assert.equal(s.claims,undefined);
+      await old.call(execute);
+      assert.equal(s.calls.length,mode==='ambiguous'?2:1);
+      if (!navigation.aborted) {
+        const saved=s.sockets.at(-1);
+        await saved.call({id:'4'.repeat(32),action:'list'});
+        assert.ok(!navigation.aborted);
+        s.thread=crypto.randomUUID();
+        await s.bridge.refresh(true);
+        s.thread=thread;
+        await s.bridge.refresh(true);
+        assert.ok(navigation.aborted);
+      }
+      s.bridge.stop();
+    }
+  }
 });
