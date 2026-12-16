@@ -130,12 +130,12 @@ function conversationFiles(host, frame, ctx, owner, valid, status, clearContext)
   let excerpt, viewGeneration = 0, scope = 0, attached;
   let view = new AbortController();
   const viewSignal = () => AbortSignal.any([host.signal,view.signal]);
-  function leaveScope() {
+  function leaveScope(promote=false) {
     ++scope;
     view.abort();
     view = new AbortController();
     dismiss();
-    clearContext?.();
+    clearContext?.(promote);
   }
   function dismiss() {
     ++viewGeneration;
@@ -248,7 +248,9 @@ function conversationFiles(host, frame, ctx, owner, valid, status, clearContext)
     const available = valid() && !!attached && attached === frame.contentDocument;
     const path = available ? route() : undefined;
     if (path === displayedPath && panel.hidden === !available) return;
-    leaveScope();
+    // A same-document save is only an opportunity to ask the broker. Reload,
+    // branch changes and subsequent navigation always start empty.
+    leaveScope(available && displayedPath === 'new' && !!path && path !== 'new');
     panel.hidden = !available;
     ++serial;
     writing = 0;
@@ -424,7 +426,7 @@ export function bindToolDraft(win, signal, begin) {
 
 // Bound to one saved conversation in the signed-in desktop. The session cookie
 // stays in the browser and the iframe never receives an executable command.
-export function browserToolBridge(host, ctx, current, route) {
+export function browserToolBridge(host, ctx, current, route, notice=()=>{}) {
   let connection, timer, backoff = 1000;
   const active = c => c === connection && !c.signal.aborted && current() &&
     ctx.valid() && route() === c.thread;
@@ -448,7 +450,10 @@ export function browserToolBridge(host, ctx, current, route) {
         (policy.calculator !== true && policy.applications !== true)) return null;
     return policy;
   }
-  async function refresh() {
+  async function refresh(promote=false) {
+    // Never claim on a reconnect, a settings event, or after the old transport failed.
+    const transfer = promote === true && connection?.draft && !connection.signal.aborted &&
+      connection.socket?.readyState === 1 ? connection.listing : null;
     stop();
     if (!current() || !ctx.valid() || host.signal.aborted) return;
     const thread = route();
@@ -463,10 +468,14 @@ export function browserToolBridge(host, ctx, current, route) {
     url.searchParams.set(draft?'draft':'thread',id);
     const controller = new AbortController();
     const c = connection = {controller,thread,draft,signal:controller.signal};
+    const listAgain = () => {
+      if (active(c)) notice('Ask to list the file again in this conversation before opening it.');
+    };
     try {
       const initial = await permissions(c);
       if (!active(c)) return;
       if (!initial) {
+        if (transfer) listAgain();
         // A desktop settings change wakes the bridge immediately. Check less
         // often for grants made in a separate window or browser.
         timer = setTimeout(refresh,60000);
@@ -485,21 +494,64 @@ export function browserToolBridge(host, ctx, current, route) {
       // A new dispatcher discards all old list IDs, including on A to B to A.
       const commands = host.assistantCommands(scope);
       const socket = c.socket = new WebSocket(url.href);
-      socket.onclose = () => retry(c);
+      let claimReady, acceptClaim, finish;
+      if (transfer && !draft && transfer.ticket && transfer.revision === revision &&
+          initial.applications === true && commands.claimListing) {
+        // Only a finished Files listing can cross the save. Wait for the first
+        // authenticated response before answering a possibly concurrent list.
+        claimReady = new Promise(resolve=>{
+          let live = true, sent = false;
+          const timeout = setTimeout(()=>finish(false),1800);
+          finish = ok => {
+            if (!live) return;
+            live = false;
+            clearTimeout(timeout);
+            c.signal.removeEventListener('abort',cancel);
+            socket.onopen = null;
+            acceptClaim = undefined;
+            if (!ok) listAgain();
+            resolve();
+          };
+          const cancel = () => finish(false);
+          c.signal.addEventListener('abort',cancel,{once:true});
+          socket.onopen = () => {
+            if (!live || !active(c) || sent) return;
+            sent = true;
+            try {
+              socket.send(JSON.stringify({type:'claim-listing',id:transfer.id,draft:transfer.draft}));
+            } catch { finish(false); }
+          };
+          acceptClaim = async data => {
+            acceptClaim = undefined;
+            if (!sent || data.id !== transfer.id || data.accepted !== true ||
+                data.thread !== thread || data.revision !== revision) return finish(false);
+            const claimLive = () => live && active(c) && socket.readyState === 1;
+            try {
+              finish(await commands.claimListing(transfer.ticket,{signal:c.signal,claimLive}) === true);
+            } catch { finish(false); }
+          };
+        });
+      } else if (transfer) listAgain();
+      socket.onclose = () => { finish?.(false); retry(c); };
       const seen = new Set();
       socket.onmessage = async event => {
         if (!active(c) || typeof event.data !== 'string' || event.data.length > 16384) return;
         let data;
         try { data = JSON.parse(event.data); } catch { return; }
+        if (data?.type === 'listing-claim') return acceptClaim?.(data);
         const id = data?.id;
         if (typeof id !== 'string' || !id || id.length > 128 || seen.has(id)) return;
         if (seen.size >= 1024) return retry(c);
         seen.add(id);
+        if (claimReady) await claimReady;
+        if (!active(c)) return;
         let result = null;
+        const context={signal:c.signal,thread,draft,turn:data.request?.turn};
         try {
-          const context={...c,turn:data.request?.turn};
           if (/^[a-f0-9]{32}$/.test(context.turn) && data.thread === thread && data.revision === revision &&
               ['list','execute'].includes(data.action) && await scope(context)) {
+            if (draft && data.action==='execute' && data.listingProof===true && /^[a-f0-9]{32}$/.test(id))
+              context.listingTicket=Object.freeze({});
             const reply = await commands(data.action,data.request,context);
             if (await scope(context)) result = reply ?? null;
           }
@@ -507,8 +559,12 @@ export function browserToolBridge(host, ctx, current, route) {
         if (!active(c) || socket.readyState !== 1) return;
         backoff = 1000;
         socket.send(JSON.stringify({id,result}));
+        if (draft && data.action==='execute' && Array.isArray(result?.entries) &&
+            result.entries.some(row=>row.directory===false && /\.txt$/i.test(row.path))) {
+          c.listing={id,draft:thread,revision,ticket:context.listingTicket};
+        }
       };
-    } catch { retry(c); }
+    } catch { if (transfer) listAgain(); retry(c); }
   }
   host.signal.addEventListener('abort',stop,{once:true});
   window.addEventListener('webos:assistant-tools-changed',refresh,{signal:host.signal});
@@ -592,7 +648,8 @@ export function mount(host) {
         const path=()=>frame.contentDocument && frame.contentWindow.location.pathname;
         const isNew=()=>/^\/ai-chat\/c\/new\/?$/.test(path());
         bridge = browserToolBridge(host,ctx,current,()=>isNew()?draftKey:
-          path()?.match(/^\/ai-chat\/c\/([a-f0-9-]{36})\/?$/i)?.[1]);
+          path()?.match(/^\/ai-chat\/c\/([a-f0-9-]{36})\/?$/i)?.[1],
+          message=>{status.textContent=message;});
         let bound;
         const bind=()=>{
           const doc=frame.contentDocument;
@@ -609,10 +666,10 @@ export function mount(host) {
         frame.addEventListener('load',bind,{signal:host.signal});
         bind();
       }
-      const files = version === '2' ? conversationFiles(host,frame,ctx,owner,()=>current() && ctx.valid(),status,()=>{
+      const files = version === '2' ? conversationFiles(host,frame,ctx,owner,()=>current() && ctx.valid(),status,promote=>{
         bar?.clearContext?.();
         draftKey=undefined;
-        void bridge?.refresh();
+        void bridge?.refresh(promote===true);
       }) : null;
       if (files) toolbar.append(files.panel);
       else for (const [label,mode] of [['Reference WebOS File','reference'],['Edit WebOS File','edit']]) {

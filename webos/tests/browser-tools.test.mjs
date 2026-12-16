@@ -16,18 +16,27 @@ function fixture(t) {
     call(data={}) {return this.onmessage({data:JSON.stringify({id:'1',action:'list',thread,revision:'one',request:{turn:'a'.repeat(32)},...data})});}
   };
   t.after(()=>{abort.abort();delete globalThis.window;delete globalThis.location;delete globalThis.WebSocket;});
-  const host = {signal:abort.signal,assistantCommands:scope=>async(action,request,c)=>{
+  const host = {signal:abort.signal,assistantCommands:scope=>Object.assign(async(action,request,c)=>{
     if (!await scope(c))return null;
     state.calls.push({action,request,signal:c.signal});
     if (state.wait) await state.wait;
+    if (c.listingTicket) {
+      state.ticket=c.listingTicket;
+      return {directory:'',revision:7,total:1,entries:[{path:'Test.txt',name:'Test.txt',directory:false}]};
+    }
     return action==='list' ? {id:'token',commands:[]} : 42;
-  }};
+  }, {claimListing:async(ticket,c)=>{
+    assert.equal(ticket,state.ticket);
+    assert.ok(c.claimLive());
+    state.claims=(state.claims||0)+1;
+    return true;
+  }})};
   const ctx={valid:()=>state.valid,files:{request:async(op,data)=>{
     assert.equal(op,'assistant-tools');
     assert.equal(data.resource,'ai-chat');
     return state.policy;
   }}};
-  const bridge=browserToolBridge(host,ctx,()=>state.valid,()=>state.thread);
+  const bridge=browserToolBridge(host,ctx,()=>state.valid,()=>state.thread,msg=>state.notice=msg);
   return Object.assign(state,{abort,bridge});
 }
 
@@ -45,6 +54,45 @@ test('no transport for a draft, invalid endpoint, ungranted tools or lost accoun
   s.policy.calculator=true;
   await s.bridge.refresh();
   assert.equal(s.sockets.length,0);
+});
+
+test('only an authenticated save may transfer a completed listing, before normal discovery',async t=>{
+  const draft='draft/'+crypto.randomUUID(), id='c'.repeat(32);
+  for (const mode of ['success','wrong','revoke','event','reconnect']) {
+    const s=fixture(t);
+    s.thread=draft;
+    s.policy.applications=true;
+    await s.bridge.refresh();
+    const [old]=s.sockets;
+    await old.call({id,action:'execute',listingProof:true,thread:draft});
+    assert.ok(s.ticket);
+    s.thread=thread;
+    await s.bridge.refresh(mode==='event'?new Event('webos:assistant-tools-changed'):mode!=='reconnect');
+    assert.equal(old.readyState,3);
+    assert.ok(s.calls[0].signal.aborted);
+    const saved=s.sockets.at(-1);
+    saved.onopen?.();
+    if (mode==='event'||mode==='reconnect') {
+      assert.deepEqual(saved.responses,[]);
+    } else {
+      assert.deepEqual(saved.responses,[{type:'claim-listing',id,draft}]);
+      const list=saved.call();
+      await turn();
+      assert.equal(s.calls.length,1);
+      if (mode==='revoke') {
+        s.policy.applications=false;
+        window.dispatchEvent(new Event('webos:assistant-tools-changed'));
+      }
+      const ack={id,type:'listing-claim',thread:mode==='wrong'?crypto.randomUUID():thread,accepted:true};
+      await saved.call(ack);
+      await list;
+      await saved.call(ack);
+      assert.equal(s.claims||0,mode==='success'?1:0);
+      assert.equal(s.calls.length,mode==='revoke'?1:2);
+      if (mode==='wrong') assert.match(s.notice,/list the file again/);
+    }
+    s.abort.abort();
+  }
 });
 
 test('only new, matching commands can execute, and results require fresh permission',async t=>{
