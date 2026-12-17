@@ -499,3 +499,125 @@ test('CAD change requires an opaque inspection on the same live target and a new
   assert.equal(applied,1);
   assert.equal(cleared,3);
 });
+
+async function craftBridge(t){
+  const s=fixture(t);
+  s.policy.applications=true;
+  await s.bridge.refresh();
+  const socket=s.sockets[0],seen=[];
+  let serial=0,epoch=0;
+  const target={id:'22',valid:true};
+  s.review=async(action,context)=>{
+    if(!context.guardSignal || context.guardSignal.aborted)return null;
+    const windowId=target.id;
+    if(!target.legacy)context.guardReady=()=>target.valid && target.id===windowId && !context.guardSignal.aborted;
+    if(action==='list'){
+      target.signal=context.guardSignal;
+      return {id:crypto.randomUUID(),documentConsent:1,craftConsent:target.consent??1,
+        ...(target.live && {craftLive:[1,3]}),commands:[
+          {appId:'calculator',id:'calculate',windowId:'1'},
+          {appId:'gridcraft',id:'grid-set-cell',windowId},
+          {appId:'gridcraft',id:'pdf-rotate-page',windowId},
+          {appId:'gridcraft',id:'grid-select-cells',windowId}
+        ]};
+    }
+    if(context.guardSignal!==target.signal)return null;
+    seen.push(s.calls.at(-1).request);
+    if(target.wait)await target.wait;
+    return {status:'edited'};
+  };
+  function begin(stopEarly=false){
+    const generation=++epoch,turnId=crypto.randomUUID().replaceAll('-','');
+    const started=s.bridge.starting();
+    const stop=()=>s.bridge.withdraw({conversationId:thread,generationCreatedAt:generation});
+    if(stopEarly)stop();
+    started({conversationId:thread,streamId:thread,status:'started',generationCreatedAt:generation});
+    async function rpc(action,fields={},extra={}){
+      const id=String(++serial);
+      await socket.call({id,action,reviewGeneration:generation,request:{turn:turnId,...fields},...extra});
+      return socket.responses.find(reply=>reply.id===id);
+    }
+    return {stop,generation,turnId,rpc};
+  }
+  return {s,socket,seen,target,begin};
+}
+
+test('AI Chat allows one exact Craft command per foreground generation even in a live editing session',async t=>{
+  const {seen,target,begin}=await craftBridge(t);
+  let previous;
+  for(const live of [false,true,true]){
+    target.live=live;
+    const {rpc,generation,turnId}=begin();
+    const list=await rpc('list');
+    assert.equal(list.reviewGeneration,generation);
+    assert.equal(list.result.craftWrapper,turnId);
+    assert.deepEqual(list.result.craftLive,live?[1,3]:undefined);
+    assert.equal(list.result.commands[1].windowId,'22');
+    assert.equal(list.result.commands[1].id,'grid-set-cell');
+    const request={id:list.result.id,index:1,args:{cell:'A1',input:'Orange'}};
+    for(const changes of [{id:previous??'other'},{turn:'b'.repeat(32)},{index:2},{index:99}])
+      assert.equal((await rpc('execute',{...request,...changes})).result,null);
+    previous=request.id;
+    assert.equal((await rpc('execute',request,{reviewGeneration:undefined})).result,null);
+    assert.equal((await rpc('execute',request,{reviewGeneration:generation-1})).result,null);
+    const answer=await rpc('execute',request);
+    assert.equal(answer.reviewGeneration,generation);
+    assert.deepEqual(answer.result,{status:'edited'});
+    assert.deepEqual(seen.at(-1),{turn:turnId,...request});
+    assert.equal((await rpc('execute',request)).result,null);
+    assert.equal((await rpc('execute',{...request,index:3,args:{range:'A1'}})).result,null);
+    assert.equal((await rpc('list')).result,null);
+  }
+  assert.equal(seen.length,3);
+});
+
+test('Craft handshake needs a current unwithdrawn generation, Desktop guard and consent before listing',async t=>{
+  const {target,seen,begin}=await craftBridge(t);
+  for(const cause of ['early','stop','missing','old','no-consent']){
+    target.live=true;
+    target.legacy=cause==='old';
+    target.consent=cause==='no-consent'?0:1;
+    const {rpc,stop}=begin(cause==='early');
+    if(cause==='stop')stop();
+    const extra=cause==='missing'?{reviewGeneration:undefined}:{};
+    const response=await rpc('list',{},extra);
+    assert.equal(response?.result?.craftWrapper,undefined,cause);
+    const request={id:response?.result?.id??'missing',index:1,args:{cell:'B1',input:'Papaya'}};
+    assert.equal((await rpc('execute',request))?.result,null,cause);
+  }
+  assert.deepEqual(seen,[]);
+});
+
+test('Craft reply cannot cross Stop, file replacement, revocation, navigation or a new generation',async t=>{
+  for(const cause of ['stop','replacement','revoke','navigation','next','cancel']){
+    const {s,socket,target,seen,begin}=await craftBridge(t);
+    target.live=true;
+    const {rpc,generation,stop}=begin();
+    const list=await rpc('list');
+    const request={index:1,id:list.result.id,args:{cell:'A1',input:'Orange'}};
+    const pending=Promise.withResolvers();
+    target.wait=pending.promise;
+    const active=rpc('execute',request);
+    await turn();
+    assert.equal(seen.length,1);
+    assert.equal((await rpc('execute',request)).result,null);
+    if(cause==='stop')stop();
+    if(cause==='next')begin();
+    if(cause==='replacement')target.id='23';
+    if(cause==='revoke')s.policy.revision='changed';
+    if(cause==='navigation'){s.thread=crypto.randomUUID();await s.bridge.refresh();}
+    if(cause==='cancel'){
+      await socket.call({id:'2',type:'cancel-review',reviewGeneration:generation+1});
+      assert.equal(target.signal.aborted,false);
+      await socket.call({id:'2',type:'cancel-review',reviewGeneration:generation});
+    }
+    pending.resolve();
+    const response=await active;
+    if(cause==='navigation')assert.equal(response,undefined);
+    else assert.equal(response?.result,null,cause);
+    if(cause==='stop')assert.equal(response.reviewWithdrawn,true);
+    if(!['replacement','revoke'].includes(cause))assert.equal(target.signal.aborted,true);
+    assert.equal(seen.length,1);
+    s.abort.abort();
+  }
+});

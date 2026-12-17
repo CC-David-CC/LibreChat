@@ -1,3 +1,10 @@
+const craftCommands = Object.freeze({
+  wordcraft: ['read-document', 'insert-text', 'format-selection', 'select-text', 'move-cursor', 'word-history'],
+  gridcraft: ['grid-read-cells', 'grid-set-cell', 'grid-set-cells', 'grid-format-cells', 'grid-select-cells', 'grid-history'],
+  pdfcraft: ['pdf-inspect-pages', 'pdf-go-to-page', 'pdf-rotate-page', 'pdf-history']
+});
+const isCraftCommand = item => Object.hasOwn(craftCommands,item?.appId) && craftCommands[item.appId].includes(item.id);
+
 function meterPanel(frame,host,current){
   const price=document.createElement('details');
   price.style.cssText='display:block;padding:5px 10px;background:var(--desktop-raised);font-size:13px;max-height:35vh;overflow:auto';
@@ -569,7 +576,7 @@ export function bindToolDraft(win, signal, begin, reviews) {
 
 // Bound to one saved conversation in the signed-in desktop. The session cookie
 // stays in the browser and the iframe never receives an executable command.
-export function browserToolBridge(host, ctx, current, route, notice=()=>{}) {
+export function browserToolBridge(host, ctx, current, route, notice=()=>{}, captureEditor=()=>null) {
   let connection, timer, backoff = 1000;
   const active = c => c === connection && !c.signal.aborted && current() &&
     ctx.valid() && route() === c.thread;
@@ -586,7 +593,7 @@ export function browserToolBridge(host, ctx, current, route, notice=()=>{}) {
     const c=connection;
     if(!c||c.draft||!active(c)||c.socket?.readyState!==1||!AbortSignal.any||!AbortSignal.timeout)return;
     c.review?.controller.abort();
-    const run=c.review={controller:new AbortController()};
+    const run=c.review={controller:new AbortController(),editorRequest:captureEditor()};
     run.signal=AbortSignal.any([run.controller.signal,c.signal,AbortSignal.timeout(90000)]);
     return receipt=>{
       if(c.review!==run||!active(c)||run.signal.aborted||receipt?.status!=='started'||
@@ -695,7 +702,7 @@ export function browserToolBridge(host, ctx, current, route, notice=()=>{}) {
         if ((signal !== c.signal && !scopedSignals.has(signal)) || signal.aborted || !active(c)) return null;
         const policy = await permissions(c);
         if (!policy || policy.revision !== revision || signal.aborted || !active(c)) return null;
-        return {key:JSON.stringify([thread,revision,context.turn]), fileScopeKey, calculator:policy.calculator===true,
+        return {key:JSON.stringify([thread,revision,context.turn]), revision, fileScopeKey, calculator:policy.calculator===true,
           applications:policy.applications===true};
       };
       // A new dispatcher discards all old list IDs, including on A to B to A.
@@ -854,6 +861,7 @@ export function browserToolBridge(host, ctx, current, route, notice=()=>{}) {
               if(data.action==='list'&&!run.turn) {
                 run.turn=context.turn;
                 context.guardSignal=run.signal;
+                context.editorRequest=run.editorRequest;
               } else if(guarded&&run.pending===id&&!run.used){
                 reviewed=run.commands?.[data.request.index];
                 if(reviewed){
@@ -926,9 +934,12 @@ export function browserToolBridge(host, ctx, current, route, notice=()=>{}) {
           if(data.action==='list'&&Array.isArray(result.commands)&&result.documentConsent===1){
             run.snapshot=result.id;
             run.commands=result.commands.map(cmd=>
+              (result.craftConsent===1&&isCraftCommand(cmd))||
               (cmd.appId==='image-editor'&&cmd.id==='inspect-size-v1')||
               (cmd.appId==='replicad'&&['inspect-model-v2','set-parameters-v2'].includes(cmd.id))?
               {id:cmd.id,windowId:cmd.windowId}:null);
+            if(result.craftConsent===1&&result.commands.some(isCraftCommand))
+              reply.result={...result,craftWrapper:context.turn};
             if(c.model&&performance.now()<c.model.until&&Array.isArray(context.modelOffers)){
               const index=run.commands.findIndex((cmd,i)=>cmd?.id==='set-parameters-v2'&&
                 cmd.windowId===c.model.window&&context.modelOffers.includes(i));
@@ -1008,9 +1019,11 @@ export function mount(host) {
       element.prepend(bar);
       bar.attachLayout?.(element,frame);
       window.addEventListener('message',event=>{
-        if (event.source===frame.contentWindow && event.origin===location.origin &&
-            event.data?.type==='webos:direct-command' && current() && ctx.valid())
-          void bar.runCommand(event.data.text);
+        if (event.source!==frame.contentWindow || event.origin!==location.origin || !current() || !ctx.valid()) return;
+        if (event.data?.type==='webos:launcher-apps' && Object.keys(event.data).length===1 && event.ports.length===1) {
+          const [port]=event.ports;
+          try { port.postMessage(bar.launchApps?.() ?? []); } finally { port.close(); }
+        } else if (event.data?.type==='webos:direct-command') void bar.runCommand(event.data.text);
       },{signal:host.signal});
     }
     function connectFiles() {
@@ -1050,7 +1063,7 @@ export function mount(host) {
         const isNew=()=>/^\/ai-chat\/c\/new\/?$/.test(path());
         bridge = browserToolBridge(host,ctx,current,()=>isNew()?draftKey:
           path()?.match(/^\/ai-chat\/c\/([a-f0-9-]{36})\/?$/i)?.[1],
-          message=>{status.textContent=message;});
+          message=>{status.textContent=message;},()=>bar?.captureEditor?.());
         let bound;
         const bind=()=>{
           const doc=frame.contentDocument;

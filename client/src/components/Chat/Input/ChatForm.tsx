@@ -57,6 +57,7 @@ import {
 import { onGreetingSettled, canClaimWelcomeFocus, isTouchFirst } from '../welcome';
 import { useComposerPreferences } from '~/Providers/ComposerPreferencesContext';
 import { useFileExclusionPending, useGetStartupConfig } from '~/data-provider';
+import Launcher, { directCommand, embedded, routeLocally } from './Launcher';
 import useDiscardPastedFiles from '~/hooks/Files/useDiscardPastedFiles';
 import useComposerRestore from '~/hooks/Input/useComposerRestore';
 import { useChatSettings } from '~/Providers/ChatSettingsContext';
@@ -445,7 +446,7 @@ const ChatForm = memo(function ChatForm({
     publishComposerRestore(restoreReclaimedSteer);
     return () => publishComposerRestore(null);
   }, [publishComposerRestore, restoreReclaimedSteer]);
-  const steering = useSteering({
+  const run = useSteering({
     discardFiles,
     consumeDraft,
     addedConversation: addedConvo,
@@ -463,6 +464,20 @@ const ChatForm = memo(function ChatForm({
     sendNow,
     stopGenerating,
   });
+  const steering = useMemo(
+    () =>
+      embedded()
+        ? {
+            ...run,
+            queueFromComposer: routeLocally(run.queueFromComposer),
+            steerFromComposer: routeLocally(run.steerFromComposer),
+            submitDuringRun: routeLocally(run.submitDuringRun),
+            interruptAndSend: routeLocally(run.interruptAndSend),
+            interruptSteer: routeLocally(run.interruptSteer),
+          }
+        : run,
+    [run],
+  );
   /* A steer retried from the thread can land in the queue after the run it
      belonged to has ended and spent its one-shot drain signal; the thread
      reaches the drain through the same host as the restore above. */
@@ -565,7 +580,7 @@ const ChatForm = memo(function ChatForm({
    * than start a turn the paused run would drop. */
   const dictationAsk = useCallback<TAskFunction>(
     (props) => {
-      if (playground) return;
+      if (playground || directCommand(props.text)) return;
       if (dictationAnswerModeActive && submitAnswerText(props.text)) {
         return;
       }
@@ -722,16 +737,7 @@ const ChatForm = memo(function ChatForm({
   return (
     <ComposerFrame
       onSubmit={methods.handleSubmit((data) => {
-        if (
-          !isPreparingFromUrl &&
-          window.parent !== window &&
-          location.pathname.startsWith('/ai-chat/') &&
-          /^\/(open|weather|files|calculate)(?:[ \t]+[^\r\n]+)?$/i.test(data.text.trim())
-        ) {
-          window.parent.postMessage(
-            { type: 'webos:direct-command', text: data.text },
-            location.origin,
-          );
+        if (!isPreparingFromUrl && directCommand(data.text)) {
           return;
         }
         if (!isPreparingFromUrl && submitComposerText(data) !== false) {
@@ -777,6 +783,18 @@ const ChatForm = memo(function ChatForm({
       }
       popovers={
         <>
+          {routed &&
+            isTextAreaFocused &&
+            !routePending &&
+            !draftBlocked &&
+            !composerReserved &&
+            embedded() && (
+              <Launcher
+                key={conversationId}
+                input={textAreaRef}
+                thread={conversationId || Constants.NEW_CONVO}
+              />
+            )}
           {workspaceInSession &&
             slot?.id === conversationId &&
             (codeWorkspace.visible || !!conversation?.codeWorkspaces?.length) &&
@@ -901,7 +919,17 @@ const ChatForm = memo(function ChatForm({
               }
               handleKeyDown(e);
             },
-            onKeyUp: handleKeyUp,
+            onKeyUp: (e) => {
+              // Keep the native prompt picker from taking focus mid-command.
+              if (
+                embedded() &&
+                e.currentTarget.value.length > 0 &&
+                e.currentTarget.value.length <= 5 &&
+                '/open'.startsWith(e.currentTarget.value.toLowerCase())
+              )
+                return;
+              handleKeyUp(e);
+            },
             onCompositionStart: handleCompositionStart,
             onCompositionEnd: handleCompositionEnd,
             id: composerTextareaId(index),

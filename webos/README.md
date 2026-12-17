@@ -1,6 +1,14 @@
 # Using AI Chat and WordCraft on ksu.codes
 
-Open **Sources and tools** on the right in a wide chat or above the conversation on small screens. The [OpenViking guide](https://github.com/CC-David-CC/open-webui/blob/webos/assistant-sidebar/webos/USING-OPENVIKING.md) explains document search, two sample files, Assistant and permissions for the two WebOS chat apps. AI Chat uses **My Files** and keeps its own conversation history.
+Open **Sources and tools** on the right in a wide chat or above the conversation on small screens. The [OpenViking guide](https://github.com/CC-David-CC/open-webui/blob/webos/craft-agent/webos/USING-OPENVIKING.md) explains document search, two sample files, Assistant and permissions for the two WebOS chat apps. AI Chat uses **My Files** and keeps its own conversation history.
+
+## Work in an open editor
+
+Type `/open wo`, choose **WordCraft** and confirm **Open**. The list is filtered on your device. In a saved AI Chat conversation, choose **Sources and tools**, **Tools**, then **Ask to use apps**. Choose one window under **Live editing** and check the filename. That chat can read and change the document without asking at every step. Only share documents you are comfortable sending to the model.
+
+AI Chat takes one editor action per request. Try “Insert the words Garden Party at the cursor in WordCraft.” Then ask “Read the WordCraft document.” Use **View** to take over, **Back to chat** on a phone and **Undo** or **Redo** for changes by you or chat. Choose **Stop** when finished. Use **Save** in the editor and check the CC receipt above the chat.
+
+GridCraft works with small cell ranges and can AutoSave a saved workbook. PdfCraft supports page navigation and rotation. See [editor capabilities](https://github.com/CC-David-CC/WebOS/blob/webos/craft-agent/docs/craft-editor-control.md). Stop live editing before trying the separate AI Chat file creation workflow below.
 
 | What you want to do | What you need | Where your work goes |
 | --- | --- | --- |
