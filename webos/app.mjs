@@ -111,22 +111,33 @@ function watchLaunch(frame, signal, valid, connect) {
   signal.addEventListener('abort',()=>observer?.disconnect(),{once:true});
 }
 
-function conversationFiles(host, frame, ctx, owner, valid, status, clearContext) {
-  const panel = document.createElement('details');
+function conversationFiles(host, frame, ctx, owner, valid, status, clearContext, bar) {
+  const sidebar = bar?.sources;
+  const panel = document.createElement(sidebar ? 'div' : 'details');
   const summary = document.createElement('summary');
   const rows = document.createElement('div');
   const add = document.createElement('button');
   summary.textContent = 'Files in this chat';
   add.textContent = 'Add from My Files';
   summary.style.lineHeight = controlHeight;
+  add.type = 'button';
+  if (sidebar) {
+    panel.setAttribute('role', 'group');
+    panel.setAttribute('aria-label', 'Files in this chat');
+    panel.style.cssText = 'min-width:0;overflow-wrap:anywhere';
+    add.style.cssText = 'width:100%;box-sizing:border-box;color:var(--chat-accent);background:var(--chat-tint);font-weight:600';
+    panel.append(add, rows);
+    sidebar.append(panel);
+  } else {
+    panel.append(summary, add, rows);
+    panel.style.cssText = 'padding:0.4rem 0.75rem;max-height:32vh;overflow:auto';
+  }
   add.style.minHeight = controlHeight;
-  panel.append(summary, add, rows);
-  panel.style.cssText = 'padding:0.4rem 0.75rem;max-height:32vh;overflow:auto';
   let thread;
   let draft;
   let displayedPath;
   let serial = 0;
-  let writing = 0;
+  let writing = 0, listing = 0, fileError;
   let excerpt, viewGeneration = 0, scope = 0, attached;
   let view = new AbortController();
   const viewSignal = () => AbortSignal.any([host.signal,view.signal]);
@@ -150,11 +161,48 @@ function conversationFiles(host, frame, ctx, owner, valid, status, clearContext)
     return !!key && valid() && !!attached?.documentElement && attached === frame.contentDocument &&
       key === thread && route() === displayedPath;
   }
+  function hint(text) {
+    const note = document.createElement('p');
+    note.style.cssText = 'color:var(--chat-muted);margin:.5rem 0 0;line-height:1.4';
+    note.textContent = text;
+    rows.replaceChildren(note);
+  }
+  // A route change retires the UI, but cannot withdraw an already submitted
+  // grant. Revisiting that chat must wait for the write and read its own list.
+  const pendingWrites = new Set();
+  function pendingFor(key, exceptPause=false) {
+    for (const write of pendingWrites) {
+      if (write.target === key.toLowerCase() && !(exceptPause && write.pause)) return true;
+    }
+    return false;
+  }
+  async function change(operation, data, generation) {
+    const write = {target:thread.toLowerCase(), pause:operation === 'pause-chat-files'};
+    pendingWrites.add(write);
+    try {
+      return await request(operation,data);
+    } finally {
+      pendingWrites.delete(write);
+      if (generation !== serial && active(thread) && thread.toLowerCase() === write.target &&
+          !pendingFor(thread) && !writing) {
+        void update();
+      }
+    }
+  }
+  function waitForChanges() {
+    add.disabled = true;
+    bar?.setSourceCount?.(null,'checking');
+    rows.setAttribute('aria-busy','true');
+    hint('Waiting for file access to update…');
+  }
   function show(files) {
     const shown = scope;
+    const readable = files.filter(file => file.mode === 'read' || file.mode === 'edit').length;
+    bar?.setSourceCount?.(readable, readable < files.length ? 'shared' : undefined);
     summary.textContent = 'Files in this chat ('+files.length+')';
     const focused = rows.contains(document.activeElement) ? document.activeElement.dataset : null;
     rows.replaceChildren();
+    if (sidebar && !files.length) hint('No files shared. Add a .txt, .md or .docx file to this chat.');
     for (const file of files) {
       const row = document.createElement('div');
       row.style.cssText = 'display:flex;align-items:center;gap:.5rem;flex-wrap:wrap;padding:.25rem 0';
@@ -164,14 +212,37 @@ function conversationFiles(host, frame, ctx, owner, valid, status, clearContext)
       row.setAttribute('role','group');
       row.setAttribute('aria-label',file.path);
       row.append(title);
+      if (sidebar) {
+        row.style.cssText = 'display:flex;flex-wrap:wrap;gap:.3rem;border-top:1px solid var(--chat-line);margin-top:.65rem;padding-top:.65rem';
+        title.style.cssText = 'width:100%;min-width:0;overflow-wrap:anywhere;font-weight:600';
+        title.setAttribute('dir', 'auto');
+        const permission = document.createElement('span');
+        permission.style.cssText = 'width:100%;color:var(--chat-muted);margin-bottom:.25rem';
+        permission.textContent = file.mode === 'edit' ? 'Read and edit' : file.mode === 'read' ? 'Read only' : 'Paused';
+        row.append(permission);
+      }
       for (const [label,mode,on] of [
         ['Read',file.mode==='off'?'read':'off',file.mode!=='off'],
         ['Edit',file.mode==='edit'?'read':'edit',file.mode==='edit'],
         ['Remove from chat','remove',null],
       ]) {
         const button = document.createElement('button');
+        button.type = 'button';
         button.textContent = label;
-        if (on !== null) {
+        if (sidebar) {
+          button.style.cssText = 'flex:1 1 auto;min-width:0;padding:.3rem .45rem;white-space:normal';
+          if (label === 'Read') {
+            button.textContent = on ? 'Pause' : 'Resume';
+            button.title = on ? 'Pause reading and editing' : 'Resume read-only access';
+          } else if (label === 'Edit') {
+            button.setAttribute('aria-pressed', String(on));
+            button.title = on ? 'Switch to read only' : 'Allow reading and editing';
+            if (on) button.style.background = 'var(--chat-tint)';
+          } else {
+            button.textContent = 'Remove';
+            button.title = 'Remove from this chat only';
+          }
+        } else if (on !== null) {
           button.setAttribute('aria-pressed',String(on));
           const svg = document.createElementNS('http://www.w3.org/2000/svg','svg');
           svg.setAttribute('viewBox','0 0 24 24');
@@ -193,9 +264,9 @@ function conversationFiles(host, frame, ctx, owner, valid, status, clearContext)
             button.style.background = '#414449';
             button.style.color = '#dedede';
           }
-          button.dataset.fileId = file.fileId;
-          button.dataset.permission = label;
         }
+        button.dataset.fileId = file.fileId;
+        button.dataset.permission = label;
         button.style.minHeight = controlHeight;
         button.onclick = async () => {
           const key = thread;
@@ -225,23 +296,50 @@ function conversationFiles(host, frame, ctx, owner, valid, status, clearContext)
     // share completes can be empty and must not supersede the grant.
     const mutation = operation !== 'list-chat-files';
     if (writing) return;
+    if (pendingFor(key)) return waitForChanges();
+    add.disabled = false;
     if (mutation) dismiss();
     const generation = ++serial;
+    listing = mutation ? 0 : generation;
     if (mutation) writing = generation;
+    bar?.setSourceCount?.(null,'checking');
+    if (sidebar) {
+      rows.setAttribute('aria-busy', 'true');
+      if (!rows.textContent) hint('Checking file access…');
+    }
     try {
-      const result = await request(operation,data);
+      const result = await (mutation ? change(operation,data,generation) : request(operation,data));
       if (active(key) && generation === serial) {
         show(result.files);
         if (draft && operation === 'share-chat-file') {
           frame.contentDocument.documentElement.dataset.webosFileDraft = draft;
         }
-        if (notice) status.textContent = notice;
+        if (notice || status.textContent === fileError) status.textContent = notice;
+        fileError = undefined;
       }
     } catch (error) {
       if (active(key) && generation === serial) {
+        bar?.setSourceCount?.(null);
         status.textContent = error.message || 'Your files could not be loaded.';
+        if (sidebar) {
+          fileError = status.textContent;
+          hint('File access could not be confirmed.');
+          const retry = document.createElement('button');
+          retry.type = 'button';
+          retry.textContent = 'Check files again';
+          retry.style.minHeight = controlHeight;
+          retry.onclick = () => {
+            if (generation !== serial || !active(key)) return;
+            status.textContent = '';
+            rows.replaceChildren();
+            return update();
+          };
+          rows.append(retry);
+        }
       }
     } finally {
+      if (listing === generation) listing = 0;
+      if (generation === serial) rows.setAttribute('aria-busy', 'false');
       if (writing === generation) writing = 0;
     }
   }
@@ -254,7 +352,8 @@ function conversationFiles(host, frame, ctx, owner, valid, status, clearContext)
     leaveScope(available && displayedPath === 'new' && !!path && path !== 'new');
     panel.hidden = !available;
     ++serial;
-    writing = 0;
+    writing = listing = 0;
+    fileError = undefined;
     displayedPath = path;
     rows.replaceChildren();
     status.textContent = '';
@@ -264,19 +363,25 @@ function conversationFiles(host, frame, ctx, owner, valid, status, clearContext)
     // A reload can expose a provisional Document before it has an HTML root.
     delete frame.contentDocument?.documentElement?.dataset.webosFileDraft;
     add.disabled = !thread;
+    if (sidebar) rows.setAttribute('aria-busy', 'false');
     const pending = host.w?.recordContext?.askAIChat;
     if (draft && pending?.owner === owner && active(thread)) {
       delete host.w.recordContext.askAIChat;
-      panel.open = true;
+      if (!sidebar) panel.open = true;
       void update('share-chat-file', {path:pending.path.slice(1), expectedDigest:pending.digest},
         'Read only. Enter a question to send.');
+      bar?.contextReady?.();
+      if (sidebar) bar.openMenu?.();
+      return;
     }
+    if (draft && sidebar) show([]);
     if (thread && !draft) void update();
+    if (active(thread)) bar?.contextReady?.();
   }
   add.onclick = async () => {
     sync();
     const key = thread;
-    if (!active(key) || writing) return;
+    if (!active(key) || writing || pendingFor(key)) return;
     const picked = scope;
     try {
       const path = await host.storage.pickAccountFile({extensions:['.docx','.txt','.md'],signal:viewSignal()});
@@ -300,15 +405,24 @@ function conversationFiles(host, frame, ctx, owner, valid, status, clearContext)
       if (doc !== frame.contentDocument) return;
       sync();
       const key = thread;
-      if (!active(key) || writing) return;
+      // Two branch requests both pause access. Never cross an unresolved grant.
+      if (!active(key) || writing || pendingFor(key,true)) return;
       leaveScope();
+      const pausedScope = scope;
       const generation = ++serial;
       writing = generation;
+      listing = 0;
+      bar?.setSourceCount?.(null,'checking');
+      if (sidebar) {
+        rows.setAttribute('aria-busy', 'false');
+        hint('Pausing file access…');
+      }
       try {
-        const result = await request('pause-chat-files');
+        const result = await change('pause-chat-files',{},generation);
         if (!active(key) || generation !== serial) return;
         if (result.files.some(file => file.mode !== 'off')) throw Error('File access still active.');
-        show(result.files);
+        if (pendingFor(key)) waitForChanges();
+        else show(result.files);
         status.textContent = 'File access paused after switching branches. Review files before sharing again.';
         event.detail.resume();
       } catch {
@@ -321,6 +435,7 @@ function conversationFiles(host, frame, ctx, owner, valid, status, clearContext)
         }
       } finally {
         if (writing === generation) writing = 0;
+        if (pausedScope === scope && active(key) && !writing) bar?.contextReady?.();
       }
     },{signal:host.signal});
     doc.addEventListener('click',async event => {
@@ -334,7 +449,7 @@ function conversationFiles(host, frame, ctx, owner, valid, status, clearContext)
         event.stopImmediatePropagation();
         sync();
         const key = thread;
-        if (!active(key) || writing) return;
+        if (!active(key) || writing || pendingFor(key)) return;
         dismiss();
         const generation = viewGeneration;
         try {
@@ -364,7 +479,7 @@ function conversationFiles(host, frame, ctx, owner, valid, status, clearContext)
       event.stopImmediatePropagation();
       sync();
       const key = thread;
-      if (!active(key) || writing) return;
+      if (!active(key) || writing || pendingFor(key)) return;
       const opened = scope;
       try {
         const file = await request('open-chat-report',{turn:match[1]});
@@ -380,8 +495,17 @@ function conversationFiles(host, frame, ctx, owner, valid, status, clearContext)
   const timer = setInterval(sync,100);
   host.signal.addEventListener('abort',dismiss,{once:true});
   host.signal.addEventListener('abort',()=>clearInterval(timer),{once:true});
-  panel.addEventListener('toggle',()=>{if(panel.open) void update();});
-  return {panel,refresh:()=>{sync();return update();}};
+  function refresh(coalesce=false) {
+    const before = scope;
+    sync();
+    if (scope === before && !(coalesce && listing)) return update();
+  }
+  if (sidebar) {
+    sidebar.addEventListener('webos:sources-refresh', () => void refresh(true), {signal:host.signal});
+  } else {
+    panel.addEventListener('toggle',()=>{if(panel.open) void update();});
+  }
+  return {panel,refresh};
 }
 
 // Correlate just the initiating new-chat POST with its originating desktop.
@@ -874,12 +998,15 @@ export function mount(host) {
     element.replaceChildren(price, frame);
     let bar;
     if (host.chatAssistantBar) {
-      bar = host.chatAssistantBar(host,ctx,()=>current() && ctx.valid(),'ai-chat',()=>{
+      bar = host.chatAssistantBar(host,ctx,()=>current() && ctx.valid(),'ai-chat',options=>{
         const route=frame.contentWindow.location.pathname.match(/^\/ai-chat\/c\/(new|[a-f0-9-]{36})\/?$/i);
-        if(!route)throw Error('Open a conversation first.');
-        return {selection:frame.contentWindow.getSelection()?.toString(),thread:route[1]==='new'?undefined:route[1]};
+        if (!route || !current() || !ctx.valid()) throw Error('Open a conversation first.');
+        const thread = route[1] === 'new' ? undefined : route[1];
+        if (options?.settingsOnly === true) return {thread};
+        return {selection:frame.contentWindow.getSelection()?.toString(),thread};
       });
       element.prepend(bar);
+      bar.attachLayout?.(element,frame);
       window.addEventListener('message',event=>{
         if (event.source===frame.contentWindow && event.origin===location.origin &&
             event.data?.type==='webos:direct-command' && current() && ctx.valid())
@@ -887,6 +1014,9 @@ export function mount(host) {
       },{signal:host.signal});
     }
     function connectFiles() {
+      if (version !== '2' && /^\/ai-chat\/c\/(new|[a-f0-9-]{36})\/?$/i.test(frame.contentWindow.location.pathname)) {
+        bar?.contextReady?.();
+      }
       if (version !== '1' && version !== '2') return;
       const toolbar = document.createElement('div');
       const status = document.createElement('span');
@@ -944,9 +1074,11 @@ export function mount(host) {
         bar?.clearContext?.();
         draftKey=undefined;
         void bridge?.refresh(promote===true);
-      }) : null;
-      if (files) toolbar.append(files.panel);
-      else for (const [label,mode] of [['Reference WebOS File','reference'],['Edit WebOS File','edit']]) {
+      },bar) : null;
+      if (files) {
+        if (!bar?.sources) toolbar.append(files.panel);
+        else status.style.cssText = 'display:block;padding-inline:.75rem;overflow-wrap:anywhere';
+      } else for (const [label,mode] of [['Reference WebOS File','reference'],['Edit WebOS File','edit']]) {
         const button = document.createElement('button');
         button.type = 'button'; button.textContent = label;
         button.style.minHeight = controlHeight;

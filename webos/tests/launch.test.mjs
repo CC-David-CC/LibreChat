@@ -54,6 +54,7 @@ class Element extends EventTarget {
   all(name) {
     return this.children.flatMap(child=>[...(child.name===name?[child]:[]),...child.all(name)]);
   }
+  querySelectorAll(selector) { return this.all(selector); }
   focus() { document.activeElement=this; }
 }
 class Doc extends EventTarget {
@@ -117,9 +118,30 @@ async function fixture(t, version='2', ok=true, ask=false, withBar=false) {
     globalThis.window = new EventTarget();
     t.after(()=>{delete globalThis.window;});
     state.cleared = 0;
-    host.chatAssistantBar = () => Object.assign(new Element('div'),{
-      clearContext:()=>state.cleared++
-    });
+    const bar = new Element('div');
+    host.chatAssistantBar = (_,ctx,valid,app,selection) => {
+      assert.equal(app,'ai-chat');
+      state.selection = selection;
+      return bar;
+    };
+    bar.clearContext = () => { state.cleared++; state.count = null; state.label = undefined; };
+    if (withBar === 'sidebar') {
+      state.bar = bar;
+      state.opened = state.ready = 0;
+      bar.sources = new Element('section');
+      bar.append(bar.sources);
+      bar.attachLayout = (root,frame) => {
+        assert.equal(root.children[0],bar);
+        assert.equal(frame.parent,root);
+        state.frame = frame;
+      };
+      bar.setSourceCount = (count,label) => { state.count = count; state.label = label; };
+      bar.contextReady = () => { state.ready++; };
+      bar.openMenu = () => {
+        state.opened++;
+        bar.sources.dispatchEvent(new Event('webos:sources-refresh'));
+      };
+    }
   }
   const view = mount(host);
   if(!ok){
@@ -497,3 +519,243 @@ test('a failed pause restores controls, and late pause errors and reports stay s
   await settle();
   assert.match(x.root.textContent,/File access paused after switching/);
 });
+
+test('sidebar preserves the frame, meter and draft and counts only readable shared files',async t=>{
+  const x=await fixture(t,'2',true,false,'sidebar');
+  const {bar}=x.state;
+  assert.equal(x.state.frame,x.frame);
+  assert.equal(x.state.ready,0);
+  const doc=healthy();
+  x.load(doc);
+  assert.equal(x.state.ready,1);
+  assert.equal(x.state.count,0);
+  assert.match(bar.sources.textContent,/No files shared/);
+  assert.equal(x.state.label,undefined);
+  assert.ok(bar.sources.contains(x.button('Add from My Files')));
+  assert.equal(x.tools(),0);
+  assert.equal(x.root.all('summary')[0].textContent,'Metered in CC · Token prices and receipts');
+  await x.button('Add from My Files').onclick();
+  assert.match(bar.sources.textContent,/Orchard.mdRead only/);
+  assert.equal(x.state.count,1);
+  assert.equal(x.root.all('span').find(el=>el.attributes.role==='status').textContent,'File added to this chat.');
+  for (const name of ['Pause','Edit','Remove','Add from My Files']) {
+    assert.equal(x.button(name).style.minHeight,'44px');
+  }
+  let approved=false;
+  x.host.ui={confirm:async (text,options)=>{
+    assert.match(text,/stays in My Files/);
+    assert.equal(options.confirmLabel,'Remove from chat');
+    return approved;
+  }};
+  const modes=[];
+  x.files.request=async (op,data)=>{
+    assert.equal(op,'change-chat-access');
+    assert.equal(data.fileId,'orchard');
+    assert.equal(data.thread,'draft/'+doc.documentElement.dataset.webosFileDraft);
+    modes.push(data.mode);
+    return {files:data.mode==='remove'?[]:[{fileId:'orchard',path:'Orchard.md',mode:data.mode}]};
+  };
+  x.button('Pause').focus();
+  await x.button('Pause').onclick();
+  assert.equal(document.activeElement,x.button('Resume'));
+  assert.equal(x.state.count,0);
+  assert.match(bar.sources.textContent,/Paused/);
+  await x.button('Resume').onclick();
+  assert.equal(x.state.count,1);
+  await x.button('Edit').onclick();
+  assert.equal(x.button('Edit').attributes['aria-pressed'],'true');
+  assert.match(bar.sources.textContent,/Read and edit/);
+  await x.button('Edit').onclick();
+  await x.button('Remove').onclick();
+  assert.equal(x.state.count,1);
+  approved=true;
+  await x.button('Remove').onclick();
+  assert.equal(x.state.count,0);
+  assert.deepEqual(modes,['off','read','edit','read','remove']);
+  assert.match(bar.sources.textContent,/No files shared/);
+  assert.equal(x.state.label,undefined);
+  assert.equal(doc.input.value,'Existing draft');
+  assert.equal(x.frame.parent,x.root);
+  assert.deepEqual(x.frame.loads,[path]);
+});
+
+test('sidebar opens for the intended draft once and never refreshes over a pending write',async t=>{
+  const x=await fixture(t,'2',true,true,'sidebar');
+  const {bar}=x.state;
+  let finish;
+  const ops=[];
+  x.files.request=(op,data)=>{
+    ops.push(op);
+    assert.equal(data.expectedDigest,'a'.repeat(64));
+    return new Promise(resolve=>{finish=resolve;});
+  };
+  const doc=healthy();
+  x.load(doc);
+  assert.equal(x.state.opened,1);
+  assert.equal(x.state.count,null);
+  bar.sources.dispatchEvent(new Event('webos:sources-refresh'));
+  await x.button('Add from My Files').onclick();
+  assert.equal(x.state.picks,0);
+  finish({files:[{fileId:'a',path:'Orchard.md',mode:'read'}]});
+  await settle();
+  assert.deepEqual(ops,['share-chat-file']);
+  assert.equal(x.state.count,1);
+  assert.match(x.root.textContent,/Read only. Enter a question/);
+  assert.equal(doc.input.value,'Existing draft');
+  x.load(healthy());
+  assert.equal(x.state.opened,1);
+  assert.equal(x.state.count,0);
+});
+
+test('sidebar refresh, errors and late responses stay scoped to the active route',async t=>{
+  const x=await fixture(t,'2',true,false,'sidebar');
+  const {bar}=x.state;
+  const refresh=()=>bar.sources.dispatchEvent(new Event('webos:sources-refresh'));
+  x.load(healthy());
+  const pending=[];
+  x.files.request=(op,data)=>new Promise((resolve,reject)=>pending.push({op,data,resolve,reject}));
+  navigate(x,threadA);
+  refresh();
+  assert.equal(pending.length,1);
+  assert.equal(x.state.count,null);
+  navigate(x,threadB);
+  navigate(x,threadA);
+  assert.equal(pending.length,3);
+  pending[2].resolve({files:['read','edit','off'].map((mode,i)=>({fileId:String(i),path:mode+'.txt',mode}))});
+  await settle();
+  assert.equal(x.state.count,2);
+  assert.equal(x.state.label,'shared');
+  pending[0].resolve({files:[{fileId:'x',path:'Late.txt',mode:'read'}]});
+  pending[1].reject(Error('Other chat'));
+  await settle();
+  assert.equal(x.state.count,2);
+  assert.doesNotMatch(x.root.textContent,/Late|Other chat/);
+  refresh();
+  assert.equal(x.state.count,null);
+  pending[3].reject(Error('Offline'));
+  await settle();
+  assert.match(x.root.textContent,/Offline/);
+  assert.equal(x.state.count,null);
+  const retry=x.button('Check files again').onclick();
+  pending[4].resolve({files:[]});
+  await retry;
+  assert.equal(x.state.count,0);
+  assert.doesNotMatch(x.root.textContent,/Offline/);
+  x.state.valid=false;
+  refresh();
+  assert.equal(x.state.count,null);
+  assert.equal(pending.length,5);
+  assert.equal(bar.sources.children[0].hidden,true);
+});
+
+test('sidebar retires pending branch access and cannot restore a stale ready state',async t=>{
+  const x=await fixture(t,'2',true,false,'sidebar');
+  const doc=healthy();
+  x.load(doc);
+  const {bar}=x.state;
+  const pending=[];
+  const file={fileId:'a',path:'Orchard.md',mode:'read'};
+  x.files.request=async op=>{
+    if (op==='list-chat-files') return {files:[file]};
+    assert.equal(op,'pause-chat-files');
+    return new Promise(resolve=>pending.push(resolve));
+  };
+  navigate(x,threadA);
+  await settle();
+  let resumes=0;
+  const branch=()=>doc.dispatchEvent(new CustomEvent('webos:change-branch',{
+    cancelable:true,detail:{resume(){resumes++;}}
+  }));
+  const ready=x.state.ready;
+  branch();
+  assert.equal(x.state.count,null);
+  assert.match(bar.sources.textContent,/Pausing/);
+  assert.equal(x.button('Edit'),undefined);
+  navigate(x,threadB);
+  await settle();
+  assert.equal(x.state.ready,ready+1);
+  pending[0]({files:[]});
+  await settle();
+  assert.equal(x.state.count,1);
+  assert.equal(x.state.ready,ready+1);
+  assert.equal(resumes,0);
+  branch();
+  pending[1]({files:[{...file,mode:'off'}]});
+  await settle();
+  assert.equal(x.state.ready,ready+2);
+  assert.equal(x.state.count,0);
+  assert.equal(resumes,1);
+  assert.match(bar.sources.textContent,/Paused/);
+  assert.equal(x.state.opened,0);
+});
+
+test('sidebar settings resolve only the active thread, explicit edits still read the selection',async t=>{
+  const x=await fixture(t,'2',true,false,'sidebar');
+  x.load(healthy());
+  let reads=0;
+  x.frame.contentWindow.getSelection=()=>{reads++;return 'Selected text';};
+  const settings=()=>x.state.selection({settingsOnly:true});
+  assert.deepEqual(settings(),{thread:undefined});
+  navigate(x,threadA);
+  assert.deepEqual(settings(),{thread:threadA});
+  assert.equal(reads,0);
+  assert.deepEqual(x.state.selection(),{thread:threadA,selection:'Selected text'});
+  x.state.valid=false;
+  assert.throws(settings,/Open a conversation/);
+  assert.throws(x.state.selection,/Open a conversation/);
+  assert.equal(reads,1);
+});
+
+for (const [action,initial,mode] of [['Pause','read','off'],['Resume','off','read']]) {
+  for (const result of ['success','rejection','lost acknowledgement']) {
+    test(action+' settling after returning to the same chat reconciles access on '+result,async t=>{
+      const x=await fixture(t,'2',true,false,'sidebar');
+      const {bar}=x.state;
+      x.load(healthy());
+      let saved=initial, finish, changes=0, fresh=0;
+      const file=()=>({fileId:'a',path:'Orchard.md',mode:saved});
+      x.files.request=async (op,data)=>{
+        if (data.thread===threadB) return {files:[]};
+        assert.equal(data.thread,threadA);
+        if (op==='list-chat-files') {
+          fresh++;
+          return {files:[file()]};
+        }
+        assert.equal(op,'change-chat-access');
+        assert.equal(data.mode,mode);
+        changes++;
+        await new Promise(resolve=>{finish=resolve;});
+        if (result!=='rejection') saved=mode;
+        if (result!=='success') throw Error('Stale write failed');
+        return {files:[{...file(),path:'Old response.txt'}]};
+      };
+      navigate(x,threadA);
+      await settle();
+      const write=x.button(action).onclick();
+      navigate(x,threadB);
+      await settle();
+      assert.equal(x.state.count,0);
+      navigate(x,threadA);
+      bar.sources.dispatchEvent(new Event('webos:sources-refresh'));
+      await settle();
+      assert.equal(x.state.count,null);
+      assert.equal(x.state.label,'checking');
+      assert.equal(x.button('Edit'),undefined);
+      assert.equal(x.button('Add from My Files').disabled,true);
+      const status=x.root.all('span').find(el=>el.attributes.role==='status');
+      status.textContent='Newer notice';
+      finish();
+      await write;
+      await settle();
+      assert.equal(changes,1);
+      assert.equal(fresh,2);
+      assert.equal(x.button('Add from My Files').disabled,false);
+      assert.equal(x.state.count,saved==='off'?0:1);
+      assert.equal(x.state.label,saved==='off'?'shared':undefined);
+      assert.ok(x.button(saved==='off'?'Resume':'Pause'));
+      assert.match(bar.sources.textContent,/Orchard.md/);
+      assert.doesNotMatch(x.root.textContent,/Old response|Stale write failed/);
+      assert.equal(status.textContent,'Newer notice');
+    });
+  }
+}

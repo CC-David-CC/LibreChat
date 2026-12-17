@@ -1,5 +1,7 @@
 # Using AI Chat and WordCraft on ksu.codes
 
+Open **Sources and tools** on the right in a wide chat or above the conversation on small screens. The [OpenViking guide](https://github.com/CC-David-CC/open-webui/blob/webos/assistant-sidebar/webos/USING-OPENVIKING.md) explains document search, two sample files, Assistant and permissions for the two WebOS chat apps. AI Chat uses **My Files** and keeps its own conversation history.
+
 | What you want to do | What you need | Where your work goes |
 | --- | --- | --- |
 | Type and edit directly in WordCraft | Anyone can open **APPs → Office → WordCraft** | Guest saves are temporary and belong to the current tab. Register in that tab before leaving to keep your files. |
@@ -14,7 +16,7 @@ Open the [WebOS desktop](https://ksu.codes/), choose **APPs → Office → WordC
 
 ## Create a document in AI Chat and revise it twice
 
-1. Sign in on the [WebOS desktop](https://ksu.codes/) and open **APPs → Office → AI Chat**. WebOS signs you into LibreChat automatically. Each completed Qwen reply costs **1 CC** with zero transfer fee. Reopening a conversation is free.
+1. Sign in on the [WebOS desktop](https://ksu.codes/) and open **APPs → Office → AI Chat**. WebOS signs you into LibreChat automatically. Open the CC meter above the conversation to see token prices and receipts. A reservation covers the requested limit. The receipt reflects actual usage.
 2. Start a chat and send “Create and save a WordCraft document named Aster Letter.docx. Invite Jordan to a picnic on July 12 and sign it Robin.” Look for **Saved to My Files** and **Open in WordCraft**.
 3. In the same conversation, send “Change the date to July 15 and save the same file.” You can revise it again before opening WordCraft. Try “Add a sentence asking Jordan to bring a blanket and save it again.”
 4. Click **Open in WordCraft** on either reply. You can also close Chat and reopen **Files → Documents → Aster Letter.docx**. The original file should contain both revisions. You can type another edit directly in WordCraft and save it.
@@ -25,7 +27,9 @@ Open the [WebOS desktop](https://ksu.codes/), choose **APPs → Office → WordC
 
 ## Work with a file you already have
 
-Open **Files in this chat → Add from My Files** and select a DOCX, TXT, or Markdown file. **Read** starts on. Turn on **Edit** to allow changes to the original. **Remove from chat** revokes future access and keeps the original in My Files. Earlier quotes remain in the conversation.
+Choose **Files** in the menu and select **Add from My Files**. Select a DOCX, TXT or Markdown file. Access starts at **Read only**. Choose **Edit** to let the chat change the original, **Pause** to suspend access, **Resume** to restore read-only access or **Remove** to unshare the file and keep the original. Wait for **Checking…** to finish after changing access. Earlier messages can still include quotes.
+
+Under **Settings**, **OpenViking search** helps find matching passages. Turning it off still allows a direct read of shared text when it fits. **Saved information** controls your shared Assistant instructions, memories and prompts. A new chat edits AI Chat defaults. In a saved conversation, choices apply to that conversation. Use **Refresh** after edits in another tab. Under **Tools**, enable automatic Calculator or requests for app actions separately. Review each request before approving.
 
 To watch a revision, open the same saved DOCX in WordCraft in a second WebOS tab. If the editor has no unsaved changes, it shows the revision after AI Chat saves it. If you have already started typing in WordCraft, the editor keeps your draft and shows a newer-revision notice.
 
@@ -37,7 +41,7 @@ New chats use the 400,000-token Qwen worker on llm-49. The context meter shows t
 
 The default sampler uses temperature **0.7**, top-p **0.8**, top-k **20**, min-p **0**, presence penalty **1.5**, frequency penalty **0**, and repetition penalty **1**. Thinking stays off. You can change temperature, top-p, presence penalty, frequency penalty, or the output limit under **Advanced**.
 
-Under **Advanced**, open the context meter and choose **Compact context** to summarize prior messages. The original messages remain visible. Files and permissions stay attached to the conversation. Each completed compaction costs **1 CC**. When a long conversation automatically compacts before an answer, compaction and the answer each cost 1 CC with zero transfer fee.
+Under **Advanced**, open the context meter and choose **Compact context** to summarize prior messages. The original messages remain visible. Files and permissions stay attached to the conversation. Compaction is a separate metered request. If the conversation compacts automatically, review both the compaction and the reply in the CC meter.
 
 ## For maintainers
 
