@@ -1,9 +1,20 @@
 const craftCommands = Object.freeze({
   wordcraft: ['read-document', 'insert-text', 'format-selection', 'select-text', 'move-cursor', 'word-history'],
   gridcraft: ['grid-read-cells', 'grid-set-cell', 'grid-set-cells', 'grid-format-cells', 'grid-select-cells', 'grid-history'],
-  pdfcraft: ['pdf-inspect-pages', 'pdf-go-to-page', 'pdf-rotate-page', 'pdf-history']
+  pdfcraft: ['pdf-inspect-pages', 'pdf-go-to-page', 'pdf-rotate-page', 'pdf-history'],
+  notebook: ['notebook-read', 'notebook-write', 'notebook-run', 'notebook-output'],
+  'terminal-arm64': ['terminal-send', 'terminal-read']
 });
 const isCraftCommand = item => Object.hasOwn(craftCommands,item?.appId) && craftCommands[item.appId].includes(item.id);
+function scopedCraft(item, index, result) {
+  if (result.craftConsent !== 1 || !isCraftCommand(item)) return false;
+  if (item.appId !== 'notebook' && item.appId !== 'terminal-arm64') return true;
+  const live = result.craftLive;
+  return result.programConsent === 1 && Array.isArray(live) && live.includes(index) &&
+    live.length <= craftCommands[item.appId].length && new Set(live).size === live.length &&
+    live.every(i => Number.isInteger(i) && isCraftCommand(result.commands[i]) &&
+      result.commands[i].appId === item.appId && result.commands[i].windowId === item.windowId);
+}
 
 function meterPanel(frame,host,current){
   const price=document.createElement('details');
@@ -756,9 +767,17 @@ export function browserToolBridge(host, ctx, current, route, notice=()=>{}, capt
       socket.onclose = () => { finish?.(false); retry(c); };
       const seen = new Set();
       socket.onmessage = async event => {
-        if (!active(c) || typeof event.data !== 'string' || event.data.length > 16384) return;
+        if (!active(c) || typeof event.data !== 'string' || event.data.length > 98304) return;
+        // JSON can use a surrogate pair of escapes for one typed character.
+        // Keep the ordinary socket limit outside this one reviewed native input.
+        const large=event.data.length>16384;
+        if(large&&(!c.review?.commands||c.review.signal.aborted||c.review.used))return;
         let data;
         try { data = JSON.parse(event.data); } catch { return; }
+        if(large&&(data?.action!=='execute'||data.thread!==thread||data.revision!==revision||
+            c.review.epoch!==data.reviewGeneration||c.review.turn!==data.request?.turn||
+            data.request?.id!==c.review.snapshot||!Number.isSafeInteger(data.request?.index)||
+            !['terminal-send','notebook-write'].includes(c.review.commands[data.request.index]?.id)))return;
         if (data?.type === 'listing-claim') return acceptClaim?.(data);
         const id = data?.id;
         if (typeof id !== 'string' || !id || id.length > 128) return;
@@ -957,12 +976,12 @@ export function browserToolBridge(host, ctx, current, route, notice=()=>{}, capt
           reply.reviewGeneration=run.epoch;
           if(data.action==='list'&&Array.isArray(result.commands)&&result.documentConsent===1){
             run.snapshot=result.id;
-            run.commands=result.commands.map(cmd=>
-              (result.craftConsent===1&&isCraftCommand(cmd))||
+            run.commands=result.commands.map((cmd,index)=>
+              scopedCraft(cmd,index,result)||
               (cmd.appId==='image-editor'&&cmd.id==='inspect-size-v1')||
               (cmd.appId==='replicad'&&['inspect-model-v2','set-parameters-v2'].includes(cmd.id))?
               {id:cmd.id,windowId:cmd.windowId}:null);
-            if(result.craftConsent===1&&result.commands.some(isCraftCommand))
+            if(result.commands.some((cmd,index)=>scopedCraft(cmd,index,result)))
               reply.result={...result,craftWrapper:context.turn};
             if(c.model&&performance.now()<c.model.until&&Array.isArray(context.modelOffers)){
               const index=run.commands.findIndex((cmd,i)=>cmd?.id==='set-parameters-v2'&&

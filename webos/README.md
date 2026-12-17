@@ -1,6 +1,8 @@
-# Using AI Chat and WordCraft on ksu.codes
+# Using AI Chat and WebOS apps on ksu.codes
 
-Open **Sources and tools** on the right in a wide chat or above the conversation on small screens. The [OpenViking guide](https://github.com/CC-David-CC/open-webui/blob/webos/craft-agent/webos/USING-OPENVIKING.md) explains document search, two sample files, Assistant and permissions for the two WebOS chat apps. AI Chat uses **My Files** and keeps its own conversation history.
+For [Python Notebook and Terminal (ARM64)](https://github.com/CC-David-CC/open-webui/blob/webos/craft-live/webos/USING-OPENVIKING.md#use-python-notebook-or-terminal-arm64), choose one window in **Tools** in a saved conversation without attachments. Ask for a single action with each message. Try “Run the selected cell.” Then “Read the cell output.” Use **Stop** to disconnect. Programs already started may keep running.
+
+Open **Sources and tools** on the right in a wide chat or above the conversation on small screens. The [OpenViking guide](https://github.com/CC-David-CC/open-webui/blob/webos/craft-live/webos/USING-OPENVIKING.md) explains document search, two sample files, Assistant and permissions for the two WebOS chat apps. AI Chat uses **My Files** and keeps its own conversation history.
 
 ## Work in an open editor
 
@@ -8,7 +10,7 @@ Type `/open wo`, choose **WordCraft** and confirm **Open**. The list is filtered
 
 AI Chat takes one editor action per request. Try “Insert the words Garden Party at the cursor in WordCraft.” Then ask “Read the WordCraft document.” Use **View** to take over, **Back to chat** on a phone and **Undo** or **Redo** for changes by you or chat. Choose **Stop** when finished. Use **Save** in the editor and check the CC receipt above the chat.
 
-GridCraft works with small cell ranges and can AutoSave a saved workbook. PdfCraft supports page navigation and rotation. See [editor capabilities](https://github.com/CC-David-CC/WebOS/blob/webos/craft-agent/docs/craft-editor-control.md). Stop live editing before trying the separate AI Chat file creation workflow below.
+GridCraft works with small cell ranges and can AutoSave a saved workbook. PdfCraft supports page navigation and rotation. See [editor capabilities](https://github.com/CC-David-CC/WebOS/blob/webos/craft-live/docs/craft-editor-control.md). Stop live editing before trying the separate AI Chat file creation workflow below.
 
 | What you want to do | What you need | Where your work goes |
 | --- | --- | --- |

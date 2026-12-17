@@ -516,6 +516,9 @@ async function craftBridge(t){
     if(!target.legacy)context.guardReady=()=>target.valid && target.id===windowId && !context.guardSignal.aborted;
     if(action==='list'){
       target.signal=context.guardSignal;
+      if(target.program)return {id:crypto.randomUUID(),documentConsent:1,craftConsent:1,
+        programConsent:target.permission,...(target.live&&{craftLive:target.indices??[0,1]}),
+        commands:target.program.map((id,i)=>({id,appId:target.app,windowId:i&&target.second||windowId}))};
       return {id:crypto.randomUUID(),documentConsent:1,craftConsent:target.consent??1,
         ...(target.live && {craftLive:[1,3]}),commands:[
           {appId:'calculator',id:'calculate',windowId:'1'},
@@ -544,6 +547,34 @@ async function craftBridge(t){
   }
   return {s,socket,seen,target,begin};
 }
+
+test('program input is bound to one live window, generation and permission',async t=>{
+  const {target,seen,begin}=await craftBridge(t);
+  for(const [app,program,field] of [
+    ['notebook',['notebook-write','notebook-read'],'source'],
+    ['terminal-arm64',['terminal-send','terminal-read'],'text']
+  ]){
+    for(const change of [{permission:undefined},{permission:true},{live:false},{indices:[1,1]},
+                          {second:'77'},{app:'terminal'},{app:'linux-x11-arm64'}]){
+      Object.assign(target,{app,program,permission:1,live:true,indices:undefined,second:undefined},change);
+      const {rpc}=begin(),list=await rpc('list');
+      assert.equal(list?.result?.craftWrapper,undefined);
+      assert.equal((await rpc('execute',{id:list.result.id,index:0,args:{[field]:'hello'}}))?.result,null);
+    }
+    Object.assign(target,{app,program,permission:1,live:true,indices:undefined,second:undefined});
+    const {rpc,turnId}=begin(),list=await rpc('list');
+    assert.equal(list.result.craftWrapper,turnId);
+    const value=field==='text'?'🍐'.repeat(8000):'print(42)';
+    const request={id:list.result.id,index:0,args:{[field]:value}};
+    assert.ok((await rpc('execute',request)).result);
+    assert.deepEqual(seen.at(-1),{turn:turnId,...request});
+    assert.equal((await rpc('execute',{...request,index:1,args:{}})).result,null);
+    const pending=begin(),listed=await pending.rpc('list');
+    pending.stop();
+    assert.equal((await pending.rpc('execute',{...request,id:listed.result.id,args:{[field]:'hello'}}))?.result,null);
+  }
+  assert.equal(seen.length,2);
+});
 
 test('an early editor list waits for this saved POST receipt, even when the agent starts first',async t=>{
   const {s,socket,target,seen}=await craftBridge(t);
