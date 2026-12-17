@@ -40,7 +40,7 @@ function fixture(t) {
     assert.equal(data.resource,'ai-chat');
     return state.policy;
   }}};
-  const bridge=browserToolBridge(host,ctx,()=>state.valid,()=>state.thread,msg=>state.notice=msg);
+  const bridge=browserToolBridge(host,ctx,()=>state.valid,()=>state.thread,msg=>state.notice=msg,()=>state.captureEditor?.());
   return Object.assign(state,{abort,bridge,host});
 }
 
@@ -188,7 +188,7 @@ test('the first turn uses a separate nonce only for the local chat POST',async t
 });
 
 test('only a saved, matching, single-use Files offer can prepare a conversion',async t=>{
-  for (const mode of ['success','wrong','args','draft','replay','thread','stop','pending','close','revision','offer','legacy',
+  for (const mode of ['success','early','wrong','args','draft','replay','thread','stop','pending','close','revision','offer','legacy',
                       'withdraw','unbound','stale','older-broker','superseded']) {
     const s=fixture(t);
     s.policy.applications=true;
@@ -202,10 +202,13 @@ test('only a saved, matching, single-use Files offer can prepare a conversion',a
     s.audio={id:list,commands,conversionConsent:mode==='legacy'?0:1,
       convertOffers:[{index:mode==='offer'?0:1,revision:5,digest}]};
     const epoch=101;
-    if(!['draft','unbound'].includes(mode))
-      s.bridge.starting()({conversationId:thread,streamId:thread,status:'started',generationCreatedAt:epoch});
-    await socket.call({id:'catalog',thread:s.thread,request:{turn:turnId},
+    const receipt={conversationId:thread,streamId:thread,status:'started',generationCreatedAt:epoch};
+    const began=!['draft','unbound'].includes(mode)?s.bridge.starting():null;
+    if(mode!=='early')began?.(receipt);
+    const listingCall=socket.call({id:'catalog',thread:s.thread,request:{turn:turnId},
       conversionGeneration:mode==='older-broker'?undefined:mode==='stale'?epoch-1:epoch});
+    if(mode==='early'){await turn();assert.deepEqual(socket.responses,[]);began(receipt);}
+    await listingCall;
     const listing=socket.responses[0].result;
     if(mode==='older-broker'){
       assert.equal(listing.conversionWrapper,undefined);
@@ -254,7 +257,7 @@ test('only a saved, matching, single-use Files offer can prepare a conversion',a
       id:'review',result:null,conversionGeneration:epoch,reviewWithdrawn:true});
     if(mode==='replay')await socket.call({id:'another',action:'execute',request,conversionGeneration:epoch});
     if(['stop','pending','close','thread','superseded'].includes(mode))assert.equal(socket.responses.length,1,mode);
-    if(['success','replay'].includes(mode)){
+    if(['success','early','replay'].includes(mode)){
       assert.equal(s.calls.length,2);
       assert.deepEqual(socket.responses[1].result,{status:'prepared'});
       assert.equal(socket.responses[1].conversionGeneration,epoch);
@@ -541,6 +544,62 @@ async function craftBridge(t){
   }
   return {s,socket,seen,target,begin};
 }
+
+test('an early editor list waits for this saved POST receipt, even when the agent starts first',async t=>{
+  const {s,socket,target,seen}=await craftBridge(t);
+  target.live=true;
+  const receipt=Promise.withResolvers();
+  const win={document:{baseURI:'https://desktop.invalid/ai-chat/'},fetch:async()=>({
+    ok:true,headers:new Headers({'Content-Type':'application/json'}),clone:()=>({json:()=>receipt.promise})
+  })};
+  bindToolDraft(win,s.abort.signal,()=>undefined,s.bridge);
+  await win.fetch('api/agents/chat/Qwen',{method:'POST'});
+  const reviewGeneration=63;
+  const list=socket.call({reviewGeneration});
+  await turn();
+  assert.equal(s.calls.length,0);
+  assert.deepEqual(socket.responses,[]);
+  receipt.resolve({conversationId:thread,streamId:thread,status:'started',generationCreatedAt:reviewGeneration});
+  await list;
+  const [reply]=socket.responses;
+  assert.equal(reply.reviewGeneration,reviewGeneration);
+  assert.equal(reply.result.craftWrapper,'a'.repeat(32));
+  const request={turn:'a'.repeat(32),id:reply.result.id,index:1,args:{cell:'A1',input:'Orange'}};
+  await socket.call({id:'2',action:'execute',reviewGeneration,request});
+  assert.deepEqual(seen,[request]);
+});
+
+test('a list cannot gain editor access from a late, stopped or unrelated start receipt',async t=>{
+  for(const cause of ['stop','next','navigate','revoke','wrong epoch','wrong thread','malformed','reselect','timeout']){
+    const {s,socket,target,seen}=await craftBridge(t);
+    target.live=true;
+    s.captureEditor=()=>{
+      const chosen=target.id;
+      return ()=>target.id===chosen;
+    };
+    const review=s.review;
+    s.review=(action,ctx)=>ctx.editorRequest?.()?review(action,ctx):null;
+    const reviewGeneration=45;
+    const began=s.bridge.starting();
+    const list=socket.call({reviewGeneration});
+    await turn();
+    assert.equal(s.calls.length,0,cause);
+    if(cause==='stop')s.bridge.withdraw({conversationId:thread,generationCreatedAt:reviewGeneration});
+    if(cause==='next')s.bridge.starting();
+    if(cause==='navigate'){s.thread=crypto.randomUUID();await s.bridge.refresh();}
+    if(cause==='revoke')s.policy.revision='new';
+    if(cause==='reselect')target.id='25';
+    if(cause==='timeout')await list;
+    began({conversationId:cause==='wrong thread'?crypto.randomUUID():thread,streamId:thread,
+      status:cause==='malformed'?'invalid':'started',generationCreatedAt:reviewGeneration+(cause==='wrong epoch'?1:0)});
+    await list;
+    if(cause==='navigate')assert.deepEqual(socket.responses,[]);
+    else assert.deepEqual(socket.responses,[{id:'1',result:null}],cause);
+    if(cause!=='reselect')assert.equal(s.calls.length,0,cause);
+    assert.deepEqual(seen,[]);
+    s.abort.abort();
+  }
+});
 
 test('AI Chat allows one exact Craft command per foreground generation even in a live editing session',async t=>{
   const {seen,target,begin}=await craftBridge(t);

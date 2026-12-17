@@ -567,7 +567,7 @@ export function bindToolDraft(win, signal, begin, reviews) {
       // Wrapping a cross-realm promise first can schedule the clone too late.
       if(accept)void response.then(r=>
         r.ok&&r.headers.get('content-type')?.includes('application/json')?r.clone().json():null
-      ).then(accept).catch(()=>{});
+      ).then(accept,()=>accept(null)).catch(()=>{});
       return response;
     };
     signal.addEventListener('abort',()=>{win.fetch=fetch;},{once:true});
@@ -595,7 +595,14 @@ export function browserToolBridge(host, ctx, current, route, notice=()=>{}, capt
     c.review?.controller.abort();
     const run=c.review={controller:new AbortController(),editorRequest:captureEditor()};
     run.signal=AbortSignal.any([run.controller.signal,c.signal,AbortSignal.timeout(90000)]);
+    let release;
+    run.receipt=new Promise(resolve=>{release=resolve;});
+    run.signal.addEventListener('abort',release,{once:true});
     return receipt=>{
+      if(!run.receipt)return;
+      run.receipt=undefined;
+      run.signal.removeEventListener('abort',release);
+      release();
       if(c.review!==run||!active(c)||run.signal.aborted||receipt?.status!=='started'||
          receipt.conversationId!==c.thread||receipt.streamId!==c.thread||
          !Number.isSafeInteger(receipt.generationCreatedAt)||receipt.generationCreatedAt<=0)return;
@@ -779,6 +786,23 @@ export function browserToolBridge(host, ctx, current, route, notice=()=>{}, capt
         let result = null, withdrawn = false;
         const context={signal:c.signal,thread,draft,turn:data.request?.turn};
         const run=c.review;
+        // The socket can deliver a list while the initiating POST's cloned
+        // JSON is still being parsed. Wait only for that in-flight receipt,
+        // leaving time for Desktop within the broker's three-second limit.
+        const epoch=data.reviewGeneration??data.conversionGeneration;
+        if(run?.receipt&&!run.signal.aborted&&data.action==='list'&&
+           Number.isSafeInteger(epoch)&&epoch>(c.lastReviewEpoch??0)&&
+           data.thread===thread&&data.revision===revision&&/^[a-f0-9]{32}$/.test(context.turn)){
+          let timer;
+          try {
+            await Promise.race([run.receipt,new Promise(done=>{timer=setTimeout(done,1200);})]);
+          } finally { clearTimeout(timer); }
+          if(!active(c)||socket.readyState!==1)return;
+          if(c.review!==run||run.signal.aborted||run.epoch!==epoch){
+            socket.send(JSON.stringify({id,result:null}));
+            return;
+          }
+        }
         // Reserve before a potentially slow policy read. A cancellation
         // arriving during that read must prevent the dialog from opening.
         const guarded=data.action==='execute'&&run?.epoch&&run.epoch===data.reviewGeneration&&
