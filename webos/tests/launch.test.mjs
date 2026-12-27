@@ -759,3 +759,54 @@ for (const [action,initial,mode] of [['Pause','read','off'],['Resume','off','rea
     });
   }
 }
+
+test('notebook sharing grants only the explicitly selected page at the listed digest',async t=>{
+  const x=await fixture(t);
+  x.load(healthy());
+  const publicPage='NoteCraft/Atlas/Plans/Shared/index.md';
+  const privatePage='NoteCraft/Atlas/Plans/Private/index.md';
+  const digest='a'.repeat(64);
+  x.host.storage.pickAccountFile=async options=>{
+    assert.ok(options.extensions.includes('.notecraft'));
+    return '/Documents/Atlas.notecraft';
+  };
+  x.host.ui={prompt:async()=> '2'};
+  const request=x.files.request;
+  x.files.request=async(op,data)=>{
+    if(op==='list-chat-note-pages'){
+      x.state.requests.push([op,data]);
+      return {pages:[privatePage,publicPage],digest};
+    }
+    if(op==='share-chat-file'){
+      x.state.requests.push([op,data]);
+      return {files:[{fileId:'atlas',path:data.path,mode:'read',notePages:data.notePages}]};
+    }
+    return request(op,data);
+  };
+  await x.button('Add from My Files').onclick();
+  const [op,requestData]=x.state.requests.find(([op])=>op==='share-chat-file');
+  assert.equal(op,'share-chat-file');
+  assert.deepEqual(requestData.notePages,[publicPage]);
+  assert.equal(requestData.expectedDigest,digest);
+  assert.equal(x.button('Edit'),undefined);
+  assert.ok(x.root.textContent.includes('Selected notebook pages:'));
+});
+
+test('notebook page selection cannot grant after chat navigation',async t=>{
+  const x=await fixture(t);
+  x.load(healthy());
+  const page='NoteCraft/Atlas/Plans/Shared/index.md';
+  x.host.storage.pickAccountFile=async()=>'/Documents/Atlas.notecraft';
+  let finish;
+  x.host.ui={prompt:()=>new Promise(resolve=>{finish=resolve;})};
+  const request=x.files.request;
+  x.files.request=async(op,data)=>op==='list-chat-note-pages' ? {pages:[page],digest:'a'.repeat(64)} : request(op,data);
+  const pending=x.button('Add from My Files').onclick();
+  await settle();
+  assert.equal(typeof finish,'function');
+  x.frame.contentWindow.location.pathname='/ai-chat/c/12345678-1234-1234-1234-123456789012';
+  x.frame.contentWindow.navigation.dispatchEvent(new Event('navigate'));
+  finish('1');
+  await pending;
+  assert.ok(!x.state.requests.some(([op])=>op==='share-chat-file'));
+});

@@ -39,6 +39,8 @@ Open the [WebOS desktop](https://ksu.codes/), choose **APPs → Office → WordC
 
 Choose **Files** in the menu and select **Add from My Files**. Select a DOCX, TXT or Markdown file. Access starts at **Read only**. Choose **Edit** to let the chat change the original, **Pause** to suspend access, **Resume** to restore read-only access or **Remove** to unshare the file and keep the original. Wait for **Checking…** to finish after changing access. Earlier messages can still include quotes.
 
+To share notes, save the notebook in NoteCraft first. In AI Chat choose **Add from My Files**, pick the `.notecraft` file and enter the numbers of the pages you want to share. Only those selected pages are added, with read-only access. Save later NoteCraft edits before asking about them. If a selected page is removed, remove the notebook from the chat and select pages again. Pause or remove the file to stop future access. Earlier messages may still contain quoted text.
+
 Under **Settings**, **OpenViking search** helps find matching passages. Turning it off still allows a direct read of shared text when it fits. **Saved information** controls your shared Assistant instructions, memories and prompts. A new chat edits AI Chat defaults. In a saved conversation, choices apply to that conversation. Use **Refresh** after edits in another tab. Under **Tools**, enable automatic Calculator or requests for app actions separately. Review each request before approving.
 
 To watch a revision, open the same saved DOCX in WordCraft in a second WebOS tab. If the editor has no unsaved changes, it shows the revision after AI Chat saves it. If you have already started typing in WordCraft, the editor keeps your draft and shows a newer-revision notice.

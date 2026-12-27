@@ -129,6 +129,25 @@ function watchLaunch(frame, signal, valid, connect) {
   signal.addEventListener('abort',()=>observer?.disconnect(),{once:true});
 }
 
+// The file broker lists only the user's chosen notebook. The person selects
+// explicit pages before any page text is shared with the chat.
+export async function selectNotePages(host, pages, signal) {
+  if (!Array.isArray(pages) || !pages.length) throw Error('This notebook has no shareable pages.');
+  if (pages.length > 1000 || pages.some(p => typeof p !== 'string' || p.length > 2048))
+    throw Error('This notebook has too many pages to display here.');
+  const listing = pages.map((page, index) => `${index + 1}. ${page.replace(/^NoteCraft\//, '').replace(/\/index\.(md|html)$/, '')}`).join('\n');
+  const answer = await host.ui.prompt('Choose up to 12 page numbers, separated by commas. Only these pages will be shared.\n\n' + listing,
+    {title:'Share NoteCraft pages', signal});
+  if (answer == null) return null;
+  const input = answer.trim();
+  if (!/^\d+(\s*,\s*\d+)*$/.test(input)) throw Error('Enter page numbers separated by commas.');
+  const indices = input.split(',').map(value => Number(value.trim()));
+  if (indices.length > 12 || new Set(indices).size !== indices.length ||
+      indices.some(index => !Number.isSafeInteger(index) || index < 1 || index > pages.length))
+    throw Error('Choose up to 12 distinct page numbers from the list.');
+  return indices.map(index => pages[index-1]);
+}
+
 function conversationFiles(host, frame, ctx, owner, valid, status, clearContext, bar) {
   const sidebar = bar?.sources;
   const panel = document.createElement(sidebar ? 'div' : 'details');
@@ -220,7 +239,7 @@ function conversationFiles(host, frame, ctx, owner, valid, status, clearContext,
     summary.textContent = 'Files in this chat ('+files.length+')';
     const focused = rows.contains(document.activeElement) ? document.activeElement.dataset : null;
     rows.replaceChildren();
-    if (sidebar && !files.length) hint('No files shared. Add a .txt, .md or .docx file to this chat.');
+    if (sidebar && !files.length) hint('No files shared. Add a document or select pages from a NoteCraft notebook.');
     for (const file of files) {
       const row = document.createElement('div');
       row.style.cssText = 'display:flex;align-items:center;gap:.5rem;flex-wrap:wrap;padding:.25rem 0';
@@ -230,6 +249,12 @@ function conversationFiles(host, frame, ctx, owner, valid, status, clearContext,
       row.setAttribute('role','group');
       row.setAttribute('aria-label',file.path);
       row.append(title);
+      if (file.notePages?.length) {
+        const pages = document.createElement('span');
+        pages.textContent = 'Selected notebook pages: ' + file.notePages.map(p => p.replace(/^NoteCraft\//, '').replace(/\/index\.(md|html)$/, '')).join(', ');
+        pages.style.cssText = 'width:100%;overflow-wrap:anywhere';
+        row.append(pages);
+      }
       if (sidebar) {
         row.style.cssText = 'display:flex;flex-wrap:wrap;gap:.3rem;border-top:1px solid var(--chat-line);margin-top:.65rem;padding-top:.65rem';
         title.style.cssText = 'width:100%;min-width:0;overflow-wrap:anywhere;font-weight:600';
@@ -244,6 +269,7 @@ function conversationFiles(host, frame, ctx, owner, valid, status, clearContext,
         ['Edit',file.mode==='edit'?'read':'edit',file.mode==='edit'],
         ['Remove from chat','remove',null],
       ]) {
+        if (label === 'Edit' && file.notePages?.length) continue;
         const button = document.createElement('button');
         button.type = 'button';
         button.textContent = label;
@@ -402,9 +428,17 @@ function conversationFiles(host, frame, ctx, owner, valid, status, clearContext,
     if (!active(key) || writing || pendingFor(key)) return;
     const picked = scope;
     try {
-      const path = await host.storage.pickAccountFile({extensions:['.docx','.txt','.md'],signal:viewSignal()});
+      const path = await host.storage.pickAccountFile({extensions:['.docx','.txt','.md','.notecraft'],signal:viewSignal()});
       if (!path || !active(key) || picked !== scope) return;
-      await update('share-chat-file',{path:path.slice(1)},'File added to this chat.');
+      if (path.toLowerCase().endsWith('.notecraft')) {
+        const offered = await request('list-chat-note-pages',{path:path.slice(1)});
+        if (!active(key) || picked !== scope) return;
+        const notePages = await selectNotePages(host,offered.pages,viewSignal());
+        if (!notePages || !active(key) || picked !== scope) return;
+        await update('share-chat-file',{path:path.slice(1),expectedDigest:offered.digest,notePages},'Selected notebook pages added to this chat.');
+      } else {
+        await update('share-chat-file',{path:path.slice(1)},'File added to this chat.');
+      }
     } catch (error) { if (picked === scope && active(key)) status.textContent = error.message; }
   };
   function attach() {
